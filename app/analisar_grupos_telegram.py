@@ -820,6 +820,9 @@ def localizar_chat_visivel(
     identificador,
     nome_chat,
 ):
+    # Procura o texto exato mesmo quando ele está em um span pequeno,
+    # mas só aceita como alvo final um item real de conversa.
+
     nome_js = repr(
         nome_chat
     )
@@ -827,11 +830,16 @@ def localizar_chat_visivel(
     return avaliar(
         sock,
         identificador,
-        f"""
+        fr"""
 (() => {{
     const nome = {nome_js};
 
-    const visivel = (el) => {{
+    const normalizar = (valor) =>
+        (valor || "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const visivelTexto = (el) => {{
         try {{
             const r =
                 el.getBoundingClientRect();
@@ -841,112 +849,242 @@ def localizar_chat_visivel(
                 && r.width > 3
                 && r.height > 3
                 && r.left < 800
+                && r.top > 60
             );
         }} catch (_) {{
             return false;
         }}
     }};
 
-    const candidatos =
-        [...document.querySelectorAll(
-            '[title], [aria-label], '
-            + 'span, div'
-        )]
-        .filter(el => {{
-            if (!visivel(el)) {{
-                return false;
-            }}
-
-            const title =
-                (el.getAttribute("title") || "").trim();
-
-            const aria =
-                (el.getAttribute("aria-label") || "").trim();
-
-            const texto =
-                (el.textContent || "").trim();
-
-            return (
-                title === nome
-                || aria === nome
-                || texto === nome
+    const contemNomeExato = (el) => {{
+        const title =
+            normalizar(
+                el.getAttribute?.("title")
             );
-        }})
-        .map(el => {{
-            let alvo = el;
 
-            for (
-                let i = 0;
-                i < 8
-                && alvo
-                && alvo.parentElement;
-                i++
-            ) {{
+        const aria =
+            normalizar(
+                el.getAttribute?.("aria-label")
+            );
+
+        const texto =
+            normalizar(
+                el.textContent
+            );
+
+        return (
+            title === nome
+            || aria === nome
+            || texto === nome
+        );
+    }};
+
+    const ehItemReal = (el) => {{
+        if (!el) {{
+            return false;
+        }}
+
+        let r;
+
+        try {{
+            r =
+                el.getBoundingClientRect();
+        }} catch (_) {{
+            return false;
+        }}
+
+        if (
+            el.offsetParent === null
+            || r.width < 180
+            || r.height < 35
+            || r.left >= 800
+            || r.top <= 60
+        ) {{
+            return false;
+        }}
+
+        const tag =
+            (el.tagName || "")
+            .toLowerCase();
+
+        const role =
+            (el.getAttribute?.("role") || "")
+            .toLowerCase();
+
+        const classe =
+            (
+                typeof el.className === "string"
+                ? el.className
+                : ""
+            )
+            .toLowerCase();
+
+        const href =
+            el.getAttribute?.("href") || "";
+
+        if (
+            classe.includes(
+                "search-super-nav-scrollable"
+            )
+        ) {{
+            return false;
+        }}
+
+        return (
+            (
+                tag === "a"
+                && href.startsWith("#")
+            )
+            || classe.includes(
+                "chatlist-chat"
+            )
+            || classe.includes(
+                "row-clickable"
+            )
+            || role === "row"
+            || role === "listitem"
+        );
+    }};
+
+    const elementos = [
+        ...document.querySelectorAll(
+            '[title], [aria-label], span, div, a'
+        )
+    ]
+    .filter(
+        el =>
+            visivelTexto(el)
+            && contemNomeExato(el)
+    );
+
+    const candidatos = [];
+
+    for (const el of elementos) {{
+        let atual = el;
+
+        for (
+            let i = 0;
+            i < 14
+            && atual;
+            i++
+        ) {{
+            if (ehItemReal(atual)) {{
                 const r =
-                    alvo.getBoundingClientRect();
+                    atual.getBoundingClientRect();
 
-                const role =
-                    alvo.getAttribute?.("role") || "";
+                const classe =
+                    typeof atual.className
+                        === "string"
+                    ? atual.className
+                    : "";
 
-                if (
-                    (
-                        role === "row"
-                        || role === "listitem"
-                        || role === "button"
-                    )
-                    && r.width > 120
-                    && r.height > 30
-                ) {{
-                    break;
-                }}
+                candidatos.push({{
+                    x:
+                        r.left
+                        + Math.min(
+                            r.width / 2,
+                            250
+                        ),
 
-                if (
-                    r.width > 180
-                    && r.height > 35
-                    && r.left < 800
-                ) {{
-                    break;
-                }}
+                    y:
+                        r.top
+                        + r.height / 2,
 
-                alvo =
-                    alvo.parentElement;
+                    left:
+                        r.left,
+
+                    top:
+                        r.top,
+
+                    width:
+                        r.width,
+
+                    height:
+                        r.height,
+
+                    tag:
+                        atual.tagName || "",
+
+                    role:
+                        atual.getAttribute?.(
+                            "role"
+                        ) || "",
+
+                    classe:
+                        classe.slice(
+                            0,
+                            180
+                        ),
+
+                    href:
+                        atual.getAttribute?.(
+                            "href"
+                        ) || ""
+                }});
+
+                break;
             }}
 
-            const r =
-                alvo.getBoundingClientRect();
+            atual =
+                atual.parentElement;
+        }}
+    }}
 
-            return {{
-                x:
-                    r.left
-                    + Math.min(
-                        r.width / 2,
-                        250
-                    ),
+    const score = item => {{
+        let total = 0;
 
-                y:
-                    r.top
-                    + r.height / 2,
+        const classe =
+            (
+                item.classe || ""
+            ).toLowerCase();
 
-                left:
-                    r.left,
+        if (
+            (
+                item.tag || ""
+            ).toLowerCase()
+            === "a"
+            && (
+                item.href || ""
+            ).startsWith("#")
+        ) {{
+            total += 100;
+        }}
 
-                top:
-                    r.top,
+        if (
+            classe.includes(
+                "chatlist-chat"
+            )
+        ) {{
+            total += 80;
+        }}
 
-                width:
-                    r.width,
+        if (
+            classe.includes(
+                "row-clickable"
+            )
+        ) {{
+            total += 60;
+        }}
 
-                height:
-                    r.height
-            }};
-        }})
-        .filter(x =>
-            x.top > 50
-            && x.left < 800
-        )
-        .sort((a, b) =>
-            a.top - b.top
-        );
+        if (
+            (
+                item.role || ""
+            ).toLowerCase()
+            === "row"
+        ) {{
+            total += 30;
+        }}
+
+        return total;
+    }};
+
+    candidatos.sort(
+        (a, b) =>
+            score(b)
+            - score(a)
+            || a.top
+            - b.top
+    );
 
     return candidatos.length
         ? candidatos[0]
@@ -1232,11 +1370,8 @@ def clicar_resultado_chat_dom(
     identificador,
     nome_chat,
 ):
-    """
-    Clica no resultado exato usando o próprio DOM.
-    Isso é mais confiável no Telegram Web do que coordenadas,
-    porque alguns itens da lista têm áreas internas não clicáveis.
-    """
+    # Clica apenas em resultado real de conversa.
+    # O texto do nome pode estar em um span pequeno.
 
     nome_js = repr(
         nome_chat
@@ -1245,134 +1380,240 @@ def clicar_resultado_chat_dom(
     return avaliar(
         sock,
         identificador,
-        f"""
+        fr"""
 (() => {{
     const nome = {nome_js};
 
-    const visivel = (el) => {{
+    const normalizar = (valor) =>
+        (valor || "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const visivelTexto = (el) => {{
         try {{
-            const r = el.getBoundingClientRect();
+            const r =
+                el.getBoundingClientRect();
 
             return (
                 el.offsetParent !== null
                 && r.width > 3
                 && r.height > 3
+                && r.left < 800
+                && r.top > 60
             );
         }} catch (_) {{
             return false;
         }}
     }};
 
-    const matches =
-        [...document.querySelectorAll(
-            '[title], [aria-label], span, div'
-        )]
-        .filter(el => {{
-            if (!visivel(el)) {{
-                return false;
-            }}
-
-            const r =
-                el.getBoundingClientRect();
-
-            if (
-                r.left > 800
-                || r.top < 60
-            ) {{
-                return false;
-            }}
-
-            const title =
-                (el.getAttribute("title") || "").trim();
-
-            const aria =
-                (el.getAttribute("aria-label") || "").trim();
-
-            const texto =
-                (el.textContent || "").trim();
-
-            return (
-                title === nome
-                || aria === nome
-                || texto === nome
+    const contemNomeExato = (el) => {{
+        const title =
+            normalizar(
+                el.getAttribute?.("title")
             );
-        }});
 
-    if (!matches.length) {{
-        return {{
-            clicou: false,
-            motivo: "resultado_exato_nao_encontrado"
-        }};
-    }}
+        const aria =
+            normalizar(
+                el.getAttribute?.("aria-label")
+            );
 
-    let alvo = matches[0];
+        const texto =
+            normalizar(
+                el.textContent
+            );
 
-    for (
-        let i = 0;
-        i < 10
-        && alvo
-        && alvo.parentElement;
-        i++
-    ) {{
-        const role =
-            (alvo.getAttribute?.("role") || "")
-            .toLowerCase();
+        return (
+            title === nome
+            || aria === nome
+            || texto === nome
+        );
+    }};
+
+    const ehItemReal = (el) => {{
+        if (!el) {{
+            return false;
+        }}
+
+        let r;
+
+        try {{
+            r =
+                el.getBoundingClientRect();
+        }} catch (_) {{
+            return false;
+        }}
+
+        if (
+            el.offsetParent === null
+            || r.width < 180
+            || r.height < 35
+            || r.left >= 800
+            || r.top <= 60
+        ) {{
+            return false;
+        }}
 
         const tag =
-            (alvo.tagName || "")
+            (el.tagName || "")
+            .toLowerCase();
+
+        const role =
+            (el.getAttribute?.("role") || "")
             .toLowerCase();
 
         const classe =
             (
-                typeof alvo.className === "string"
-                ? alvo.className
+                typeof el.className === "string"
+                ? el.className
                 : ""
-            ).toLowerCase();
+            )
+            .toLowerCase();
 
         const href =
-            alvo.getAttribute?.("href") || "";
-
-        const pareceItem =
-            tag === "a"
-            || role === "button"
-            || role === "listitem"
-            || role === "row"
-            || !!href
-            || classe.includes("chatlist-chat")
-            || classe.includes("list-item")
-            || classe.includes("listitem")
-            || classe.includes("search-result")
-            || classe.includes("chat-item");
-
-        if (pareceItem) {{
-            break;
-        }}
-
-        const r =
-            alvo.getBoundingClientRect();
+            el.getAttribute?.("href") || "";
 
         if (
-            r.width > 220
-            && r.height > 45
-            && r.left < 800
+            classe.includes(
+                "search-super-nav-scrollable"
+            )
         ) {{
-            break;
+            return false;
         }}
 
-        alvo =
-            alvo.parentElement;
+        return (
+            (
+                tag === "a"
+                && href.startsWith("#")
+            )
+            || classe.includes(
+                "chatlist-chat"
+            )
+            || classe.includes(
+                "row-clickable"
+            )
+            || role === "row"
+            || role === "listitem"
+        );
+    }};
+
+    const matches = [
+        ...document.querySelectorAll(
+            '[title], [aria-label], span, div, a'
+        )
+    ]
+    .filter(
+        el =>
+            visivelTexto(el)
+            && contemNomeExato(el)
+    );
+
+    const candidatos = [];
+
+    for (const match of matches) {{
+        let atual = match;
+
+        for (
+            let i = 0;
+            i < 14
+            && atual;
+            i++
+        ) {{
+            if (ehItemReal(atual)) {{
+                candidatos.push(
+                    atual
+                );
+
+                break;
+            }}
+
+            atual =
+                atual.parentElement;
+        }}
     }}
 
-    if (!alvo) {{
+    const unicos = [
+        ...new Set(
+            candidatos
+        )
+    ];
+
+    if (!unicos.length) {{
         return {{
-            clicou: false,
-            motivo: "ancestral_clicavel_nao_encontrado"
+            clicou:
+                false,
+
+            motivo:
+                "resultado_real_nao_encontrado"
         }};
     }}
 
+    const score = el => {{
+        let total = 0;
+
+        const tag =
+            (el.tagName || "")
+            .toLowerCase();
+
+        const classe =
+            (
+                typeof el.className === "string"
+                ? el.className
+                : ""
+            )
+            .toLowerCase();
+
+        const href =
+            el.getAttribute?.("href") || "";
+
+        if (
+            tag === "a"
+            && href.startsWith("#")
+        ) {{
+            total += 100;
+        }}
+
+        if (
+            classe.includes(
+                "chatlist-chat"
+            )
+        ) {{
+            total += 80;
+        }}
+
+        if (
+            classe.includes(
+                "row-clickable"
+            )
+        ) {{
+            total += 60;
+        }}
+
+        if (
+            (
+                el.getAttribute?.("role")
+                || ""
+            ).toLowerCase()
+            === "row"
+        ) {{
+            total += 30;
+        }}
+
+        return total;
+    }};
+
+    unicos.sort(
+        (a, b) =>
+            score(b)
+            - score(a)
+    );
+
+    const alvo =
+        unicos[0];
+
     try {{
         alvo.scrollIntoView({{
-            block: "center"
+            block:
+                "center"
         }});
     }} catch (_) {{
     }}
@@ -1380,14 +1621,20 @@ def clicar_resultado_chat_dom(
     try {{
         alvo.click();
     }} catch (_) {{
-        const evento = new MouseEvent(
-            "click",
-            {{
-                bubbles: true,
-                cancelable: true,
-                view: window
-            }}
-        );
+        const evento =
+            new MouseEvent(
+                "click",
+                {{
+                    bubbles:
+                        true,
+
+                    cancelable:
+                        true,
+
+                    view:
+                        window
+                }}
+            );
 
         alvo.dispatchEvent(
             evento
@@ -1398,19 +1645,50 @@ def clicar_resultado_chat_dom(
         alvo.getBoundingClientRect();
 
     return {{
-        clicou: true,
-        tag: alvo.tagName || "",
-        role: alvo.getAttribute?.("role") || "",
+        clicou:
+            true,
+
+        tag:
+            alvo.tagName || "",
+
+        role:
+            alvo.getAttribute?.(
+                "role"
+            ) || "",
+
         classe:
-            typeof alvo.className === "string"
-            ? alvo.className.slice(0, 160)
+            typeof alvo.className
+                === "string"
+            ? alvo.className.slice(
+                0,
+                180
+            )
             : "",
+
         href:
-            alvo.getAttribute?.("href") || "",
-        left: Math.round(r.left),
-        top: Math.round(r.top),
-        width: Math.round(r.width),
-        height: Math.round(r.height)
+            alvo.getAttribute?.(
+                "href"
+            ) || "",
+
+        left:
+            Math.round(
+                r.left
+            ),
+
+        top:
+            Math.round(
+                r.top
+            ),
+
+        width:
+            Math.round(
+                r.width
+            ),
+
+        height:
+            Math.round(
+                r.height
+            )
     }};
 }})()
 """,

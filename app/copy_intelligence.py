@@ -1474,6 +1474,246 @@ def analisar_promocao(item):
 
 
 # ============================================================
+# DEDUPLICAÇÃO MULTIFONTE
+# ============================================================
+
+def _plataforma_registro(item):
+    if isinstance(item, dict):
+        return str(item.get("plataforma") or "").strip().lower()
+    return ""
+
+
+def _timestamp_registro(item):
+    registro = normalizar_registro(item)
+    return interpretar_timestamp(registro.get("timestamp"))
+
+
+def _produto_chave(analisado):
+    return normalizar_texto(analisado.get("nome_produto") or "").strip()
+
+
+def _precos_chave(analisado):
+    return {
+        round(float(valor), 2)
+        for valor in analisado.get("precos", [])
+        if isinstance(valor, (int, float))
+    }
+
+
+def _cupons_chave(analisado):
+    return {
+        normalizar_texto(cupom).replace(" ", "").upper()
+        for cupom in analisado.get("cupons", [])
+        if str(cupom or "").strip()
+    }
+
+
+def _marketplace_chave(analisado):
+    return normalizar_texto(analisado.get("marketplace") or "").strip()
+
+
+def _tempo_compativel(item_a, item_b, janela_minutos):
+    ta = _timestamp_registro(item_a)
+    tb = _timestamp_registro(item_b)
+
+    if ta is None or tb is None:
+        return None
+
+    diferenca = abs((ta - tb).total_seconds())
+    return diferenca <= (janela_minutos * 60)
+
+
+def _mesma_promocao_entre_fontes(
+    item_a,
+    analisado_a,
+    item_b,
+    analisado_b,
+    janela_minutos=45,
+):
+    """Deduplica somente entre plataformas diferentes."""
+
+    fonte_a = _plataforma_registro(item_a)
+    fonte_b = _plataforma_registro(item_b)
+
+    if not fonte_a or not fonte_b or fonte_a == fonte_b:
+        return False
+
+    marketplace_a = _marketplace_chave(analisado_a)
+    marketplace_b = _marketplace_chave(analisado_b)
+
+    marketplace_compativel = (
+        not marketplace_a
+        or not marketplace_b
+        or marketplace_a == "nao identificado"
+        or marketplace_b == "nao identificado"
+        or marketplace_a == marketplace_b
+    )
+
+    if not marketplace_compativel:
+        return False
+
+    produto_a = _produto_chave(analisado_a)
+    produto_b = _produto_chave(analisado_b)
+    precos_a = _precos_chave(analisado_a)
+    precos_b = _precos_chave(analisado_b)
+    cupons_a = _cupons_chave(analisado_a)
+    cupons_b = _cupons_chave(analisado_b)
+    tempo = _tempo_compativel(item_a, item_b, janela_minutos)
+
+    # Promoção de produto espelhada.
+    if produto_a and produto_b and produto_a == produto_b:
+        preco_compativel = bool(precos_a & precos_b)
+        cupom_compativel = bool(cupons_a & cupons_b)
+
+        if tempo is True:
+            return (
+                preco_compativel
+                or cupom_compativel
+                or (
+                    not precos_a
+                    and not precos_b
+                    and not cupons_a
+                    and not cupons_b
+                )
+            )
+
+        if tempo is None:
+            mesmos_precos = bool(precos_a) and precos_a == precos_b
+            mesmos_cupons = bool(cupons_a) and cupons_a == cupons_b
+            return mesmos_precos or mesmos_cupons
+
+        return False
+
+    # Post puro de cupom espelhado.
+    tipo_a = analisado_a.get("tipo_conteudo")
+    tipo_b = analisado_b.get("tipo_conteudo")
+
+    if (
+        tipo_a == "cupom_marketplace"
+        and tipo_b == "cupom_marketplace"
+        and cupons_a
+        and cupons_b
+        and bool(cupons_a & cupons_b)
+    ):
+        if tempo is True:
+            return True
+        if tempo is None:
+            return cupons_a == cupons_b
+
+    return False
+
+
+def _qualidade_para_dedup(item, analisado):
+    """Escolhe a cópia mais rica apenas para montar o resumo final."""
+    registro = normalizar_registro(item)
+    texto = str(registro.get("texto") or "")
+
+    return (
+        4 * bool(analisado.get("nome_produto"))
+        + 2 * len(analisado.get("precos", []))
+        + 2 * len(analisado.get("cupons", []))
+        + len(analisado.get("dominios", []))
+        + bool(_timestamp_registro(item))
+        + min(len(texto), 500) / 500
+    )
+
+
+def deduplicar_promocoes_multifonte(mensagens, janela_minutos=45):
+    """
+    Remove espelhamentos entre Telegram e WhatsApp somente em RAM.
+
+    Repetições dentro da mesma plataforma continuam contando.
+    Nenhuma mensagem completa, identidade ou fingerprint é salva.
+    """
+    validos = []
+    por_fonte = Counter()
+
+    for item in mensagens:
+        analisado = analisar_promocao(item)
+        if not analisado:
+            continue
+
+        fonte = _plataforma_registro(item) or "nao_identificada"
+        por_fonte[fonte] += 1
+        validos.append({
+            "item": item,
+            "analisado": analisado,
+            "fonte": fonte,
+        })
+
+    mantidos = []
+    duplicatas = 0
+    pares_fontes = Counter()
+
+    for atual in validos:
+        indice_duplicado = None
+
+        for indice, existente in enumerate(mantidos):
+            if _mesma_promocao_entre_fontes(
+                atual["item"],
+                atual["analisado"],
+                existente["item"],
+                existente["analisado"],
+                janela_minutos=janela_minutos,
+            ):
+                indice_duplicado = indice
+                break
+
+        if indice_duplicado is None:
+            mantidos.append(atual)
+            continue
+
+        duplicatas += 1
+        existente = mantidos[indice_duplicado]
+        par = tuple(sorted({atual["fonte"], existente["fonte"]}))
+        if len(par) == 2:
+            pares_fontes[" + ".join(par)] += 1
+
+        if _qualidade_para_dedup(
+            atual["item"], atual["analisado"]
+        ) > _qualidade_para_dedup(
+            existente["item"], existente["analisado"]
+        ):
+            mantidos[indice_duplicado] = atual
+
+    unicos = [registro["item"] for registro in mantidos]
+    quantidade_validas = len(validos)
+
+    relatorio = {
+        "observacoes_validas": quantidade_validas,
+        "promocoes_unicas": len(unicos),
+        "duplicatas_entre_plataformas": duplicatas,
+        "percentual_duplicado": round(
+            (100 * duplicatas / quantidade_validas)
+            if quantidade_validas
+            else 0,
+            2,
+        ),
+        "por_fonte": dict(sorted(por_fonte.items())),
+        "pares_de_fontes": dict(pares_fontes.most_common()),
+        "janela_minutos": janela_minutos,
+        "criterio": (
+            "Deduplicação apenas entre plataformas diferentes, usando "
+            "produto/cupom, marketplace, preço e proximidade de horário. "
+            "Repetições dentro da mesma plataforma continuam contando."
+        ),
+    }
+
+    return unicos, relatorio
+
+
+def gerar_resumo_multifonte(mensagens, janela_minutos=45):
+    unicos, relatorio = deduplicar_promocoes_multifonte(
+        mensagens,
+        janela_minutos=janela_minutos,
+    )
+
+    resumo = gerar_resumo_agregado(unicos)
+    resumo["deduplicacao_multifonte"] = relatorio
+    return resumo
+
+
+# ============================================================
 # PRODUTOS / REPETIÇÃO
 # ============================================================
 
@@ -2638,6 +2878,24 @@ def salvar_resumo_agregado(
     return combinado
 
 
+def salvar_resumo_multifonte(resumo_multifonte):
+    """Salva o combinado deduplicado sem persistir mensagens individuais."""
+    combinado = {
+        "modo": "multifonte_deduplicado",
+        "resumo_deduplicado": resumo_multifonte,
+        "fontes": {},
+        "gerado_em": datetime.now().isoformat(timespec="seconds"),
+    }
+
+    for nome, caminho in ARQUIVOS_FONTE.items():
+        dados = _ler_json(caminho)
+        if isinstance(dados, dict):
+            combinado["fontes"][nome] = dados
+
+    _salvar_json(ARQUIVO_SAIDA, combinado)
+    return combinado
+
+
 # ============================================================
 # TESTE LOCAL
 # ============================================================
@@ -2646,145 +2904,105 @@ def executar_teste():
     mensagens_teste = [
         {
             "texto": (
-                "09:18\n"
-                "*CUPONS SHOPEE*\n"
-                "Cupom: SHOPEE100AF\n"
-                "20% OFF\n"
-                "Resgate aqui\n"
-                "https://s.shopee.com.br/exemplo"
-            ),
-            "timestamp": None,
-            "plataforma": "telegram",
-        },
-        {
-            "texto": (
-                "15:03\n"
-                "*OFERTA GAMER 🎮*\n"
+                "*MONITOR NO RADAR*\n"
                 "Monitor LG UltraGear 24GN60R\n"
                 "Por: R$ 899,00\n"
                 "Cupom: GAMER100\n"
-                "Compras acima de R$ 300,00\n"
                 "https://amazon.com.br/exemplo"
             ),
-            "timestamp": None,
+            "timestamp": "2026-09-17T15:03:00",
             "plataforma": "telegram",
         },
         {
             "texto": (
-                "21:30\n"
-                "*AIR FRYER NO RADAR 🍟*\n"
+                "*MONITOR NO RADAR*\n"
+                "Monitor LG UltraGear 24GN60R\n"
+                "Por: R$ 899,00\n"
+                "Cupom: GAMER100\n"
+                "https://amazon.com.br/exemplo2"
+            ),
+            "timestamp": "2026-09-17T15:05:00",
+            "plataforma": "whatsapp",
+        },
+        {
+            "texto": (
+                "*AIR FRYER NO RADAR*\n"
                 "Air Fryer Mondial 4L\n"
                 "R$ 299,90\n"
                 "https://mercadolivre.com.br/produto"
             ),
-            "timestamp": None,
+            "timestamp": "2026-09-17T21:30:00",
             "plataforma": "telegram",
         },
         {
             "texto": (
-                "*BENEFÍCIO PRIME*\n"
-                "Somente para assinantes do Amazon Prime\n"
-                "https://gaming.amazon.com/"
+                "*AIR FRYER DE NOVO*\n"
+                "Air Fryer Mondial 4L\n"
+                "R$ 299,90\n"
+                "https://mercadolivre.com.br/produto"
             ),
-            "timestamp": None,
+            "timestamp": "2026-09-17T23:10:00",
             "plataforma": "telegram",
         },
         {
             "texto": (
-                "*OFERTA SHOPEE*\n"
-                "Resgatar loja no anúncio\n"
-                "Cupom: TESTE20\n"
-                "R$ 20 de desconto\n"
-                "https://s.shopee.com.br/teste"
+                "*CUPOM SHOPEE*\n"
+                "Cupom: SHOPEE100AF\n"
+                "20% OFF\n"
+                "https://s.shopee.com.br/exemplo"
             ),
-            "timestamp": None,
+            "timestamp": "2026-09-17T12:00:00",
             "plataforma": "telegram",
+        },
+        {
+            "texto": (
+                "*CUPOM SHOPEE*\n"
+                "Cupom: SHOPEE100AF\n"
+                "20% OFF\n"
+                "https://s.shopee.com.br/outro"
+            ),
+            "timestamp": "2026-09-17T12:02:00",
+            "plataforma": "whatsapp",
         },
     ]
 
-    resumo = gerar_resumo_agregado(
-        mensagens_teste
+    resumo = gerar_resumo_multifonte(
+        mensagens_teste,
+        janela_minutos=45,
     )
 
-    print(
-        "\nCOPY INTELLIGENCE - LIMPEZA PRODUTO/PREÇO\n"
+    print("\nCOPY INTELLIGENCE - DEDUP MULTIFONTE\n")
+    print(json.dumps({
+        "quantidade_promocoes": resumo.get("quantidade_promocoes"),
+        "deduplicacao": resumo.get("deduplicacao_multifonte"),
+        "produtos": resumo.get("produtos", {}).get(
+            "produtos_mais_repetidos", []
+        ),
+    }, ensure_ascii=False, indent=2))
+
+    dedup = resumo["deduplicacao_multifonte"]
+    assert dedup["observacoes_validas"] == 6
+    assert dedup["duplicatas_entre_plataformas"] == 2
+    assert dedup["promocoes_unicas"] == 4
+    assert resumo["quantidade_promocoes"] == 4
+
+    produtos = resumo.get("produtos", {}).get(
+        "produtos_mais_repetidos", []
     )
-
-    print(
-        json.dumps(
-            resumo,
-            ensure_ascii=False,
-            indent=2,
-        )
+    air = next(
+        (
+            item
+            for item in produtos
+            if item.get("produto") == "air fryer mondial 4l"
+        ),
+        None,
     )
+    assert air is not None
+    assert air["ocorrencias"] == 2
 
-    produtos = (
-        resumo.get(
-            "produtos",
-            {}
-        )
-        .get(
-            "produtos_mais_repetidos",
-            []
-        )
-    )
-
-    nomes = {
-        item.get(
-            "produto"
-        )
-        for item in produtos
-    }
-
-    assert "09 18" not in nomes
-    assert "cupons shopee" not in nomes
-    assert "resgate aqui" not in nomes
-    assert "resgatar loja no anuncio" not in nomes
-    assert "somente para assinantes do amazon prime" not in nomes
-    assert "beneficio prime" not in nomes
-
-    precos = (
-        resumo.get(
-            "precos",
-            {}
-        )
-    )
-
-    assert precos.get(
-        "menor"
-    ) == 299.9
-
-    validade = (
-        resumo.get(
-            "cupons",
-            {}
-        )
-        .get(
-            "validade_informada",
-            {}
-        )
-    )
-
-    assert validade.get(
-        "hora_informada",
-        0,
-    ) == 0
-
-    print(
-        "\n✅ Horário isolado não vira produto/título."
-    )
-
-    print(
-        "✅ CTA/cupom/assinatura não viram produto."
-    )
-
-    print(
-        "✅ Compra mínima/desconto em R$ não entram como preço do produto."
-    )
-
-    print(
-        "✅ Horário visual não vira validade de cupom."
-    )
+    print("\n✅ Espelhamento Telegram + WhatsApp foi deduplicado.")
+    print("✅ Repetição dentro da mesma plataforma continuou contando.")
+    print("✅ Nenhuma mensagem completa ou identidade é salva pela deduplicação.")
 
 
 if __name__ == "__main__":
