@@ -1,0 +1,48 @@
+﻿# Segredos / ambiente
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Banco e dados locais
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/copy_intelligence*.json
+
+# Perfis/sessões de navegador
+data/edge_*/
+data/*profile*/
+data/*session*/
+
+# Backups locais
+app_py_atualizado/
+app_py_atualizado_v*.zip
+*.zip
+
+# Logs / temporários
+*.log
+*.tmp
+*.bak
+*.swp
+
+# IDE / sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Firebase cache local
+.firebase/
+
+# Arquivos auxiliares/duplicados locais
+app/analisar_grupos_telegram_corrigido.py
+app/gerar_promocao_multi_ia
