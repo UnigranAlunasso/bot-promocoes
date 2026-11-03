@@ -2,6 +2,7 @@ import os
 import re
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -1901,6 +1902,10 @@ def converter_timestamp_telegram(
     17 September 2026, 11:42:08
     Views: 1 302
 
+    O fallback do elemento <time> expõe o mesmo instante em
+    datetime, no formato ISO local:
+    2026-09-17T11:42:08
+
     Retorna ISO local:
     2026-09-17T11:42:08
     """
@@ -1911,6 +1916,24 @@ def converter_timestamp_telegram(
     primeira_linha = str(
         valor
     ).splitlines()[0].strip()
+
+    # O seletor ``time[datetime]`` usado na extração pode não ter
+    # o título textual .time-inner. Aceita somente o ISO local
+    # completo que esse atributo expõe, evitando inferir formatos
+    # genéricos ou datas ambíguas.
+    if re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T"
+        r"\d{2}:\d{2}:\d{2}",
+        primeira_linha,
+    ):
+        try:
+            return datetime.fromisoformat(
+                primeira_linha
+            ).isoformat(
+                timespec="seconds"
+            )
+        except ValueError:
+            return None
 
     match = re.match(
         r"^(\d{1,2})\s+"

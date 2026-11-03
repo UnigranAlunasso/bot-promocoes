@@ -486,6 +486,64 @@ def imprimir_resumo_multifonte(
 # COLETA TELEGRAM ATÉ A DATA-LIMITE
 # ============================================================
 
+def _ir_para_final_telegram(sock, identificador=9000):
+    """
+    Retorna a conversa do Telegram para as mensagens mais recentes.
+    """
+    try:
+        resultado = telegram.avaliar(
+            sock,
+            identificador,
+            """
+            (() => {
+                const principal = document.querySelector('main');
+                if (!principal) return false;
+
+                const candidatos = Array.from(
+                    principal.querySelectorAll('div')
+                );
+
+                const rolaveis = candidatos.filter((el) => {
+                    const estilo = getComputedStyle(el);
+                    return (
+                        el.scrollHeight > el.clientHeight + 50 &&
+                        (
+                            estilo.overflowY === 'auto' ||
+                            estilo.overflowY === 'scroll'
+                        )
+                    );
+                });
+
+                if (!rolaveis.length) return false;
+
+                rolaveis.sort(
+                    (a, b) =>
+                        (b.scrollHeight - b.clientHeight) -
+                        (a.scrollHeight - a.clientHeight)
+                );
+
+                const el = rolaveis[0];
+                el.scrollTop = el.scrollHeight;
+                el.dispatchEvent(
+                    new Event('scroll', {bubbles: true})
+                );
+
+                return true;
+            })()
+            """
+        )
+
+        time.sleep(1.5)
+        return bool(resultado)
+
+    except Exception as exc:
+        print(
+            "Telegram: n?o foi poss?vel retornar ao final do chat:",
+            exc
+        )
+        return False
+
+
 def coletar_janela_telegram(
     sock,
 ):
@@ -584,6 +642,12 @@ def coletar_janela_telegram(
         len(
             mensagens
         ),
+    )
+
+    # Retorna ao final do chat ap?s a coleta hist?rica.
+    _ir_para_final_telegram(
+        sock,
+        9001,
     )
 
     return filtrar_janela(
