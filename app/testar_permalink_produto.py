@@ -58,14 +58,21 @@ def consultar_produto(
         f"products/{product_id}"
     )
 
-    resposta = httpx.get(
-        url,
-        headers={
-            "Authorization":
-                f"Bearer {ACCESS_TOKEN}"
-        },
-        timeout=20
-    )
+    try:
+        resposta = httpx.get(
+            url,
+            headers={
+                "Authorization":
+                    f"Bearer {ACCESS_TOKEN}"
+            },
+            timeout=20
+        )
+    except httpx.TimeoutException:
+        print("❌ Timeout ao consultar produto oficial.")
+        return None
+    except httpx.RequestError as erro:
+        print("❌ Erro de conexão ao consultar produto oficial:", erro)
+        return None
 
     print(
         "Status HTTP:",
@@ -78,9 +85,7 @@ def consultar_produto(
             "o produto."
         )
 
-        print(
-            resposta.text
-        )
+        print(resposta.text[:500])
 
         return None
 
@@ -109,7 +114,7 @@ def executar():
             "❌ Access Token não encontrado."
         )
 
-        return
+        return False
 
     try:
         fila_id = int(
@@ -123,7 +128,7 @@ def executar():
             "❌ ID inválido."
         )
 
-        return
+        return False
 
     registro = buscar_fila(
         fila_id
@@ -134,7 +139,7 @@ def executar():
             "❌ Produto não encontrado na fila."
         )
 
-        return
+        return False
 
     (
         product_id,
@@ -182,7 +187,7 @@ def executar():
     )
 
     if not dados:
-        return
+        return False
 
     # ========================================================
     # DADOS DO PRODUTO
@@ -341,6 +346,8 @@ def executar():
             "o preço do radar ao permalink."
         )
 
+    return True
+
 
 if __name__ == "__main__":
-    executar()
+    raise SystemExit(0 if executar() else 1)

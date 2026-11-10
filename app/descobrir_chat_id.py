@@ -23,17 +23,27 @@ def verificar_token():
         f"bot{TELEGRAM_BOT_TOKEN}/getMe"
     )
 
-    resposta = httpx.get(
-        url,
-        timeout=15
-    )
+    try:
+        resposta = httpx.get(
+            url,
+            timeout=15
+        )
+    except httpx.TimeoutException:
+        print("❌ Timeout ao validar o bot do Telegram.")
+        return False
+    except httpx.RequestError as erro:
+        print("❌ Erro de conexão ao validar o bot do Telegram:", erro)
+        return False
 
-    dados = resposta.json()
+    try:
+        dados = resposta.json()
+    except ValueError:
+        print("❌ Telegram retornou JSON inválido ao validar o bot.")
+        return False
 
     if not dados.get("ok"):
-        raise RuntimeError(
-            "Token do Telegram inválido."
-        )
+        print("❌ Token do Telegram inválido.")
+        return False
 
     bot = dados["result"]
 
@@ -45,33 +55,50 @@ def verificar_token():
         f"@{bot.get('username')}"
     )
 
+    return True
+
 
 def descobrir_canais():
+    if not TELEGRAM_BOT_TOKEN:
+        print("❌ TELEGRAM_BOT_TOKEN não encontrado no .env")
+        return False
+
     url = (
         "https://api.telegram.org/"
         f"bot{TELEGRAM_BOT_TOKEN}/getUpdates"
     )
 
-    resposta = httpx.get(
-        url,
-        params={
-            "allowed_updates": [
-                "channel_post",
-                "edited_channel_post",
-                "my_chat_member"
-            ]
-        },
-        timeout=15
-    )
+    try:
+        resposta = httpx.get(
+            url,
+            params={
+                "allowed_updates": [
+                    "channel_post",
+                    "edited_channel_post",
+                    "my_chat_member"
+                ]
+            },
+            timeout=15
+        )
+    except httpx.TimeoutException:
+        print("❌ Timeout ao consultar updates do Telegram.")
+        return False
+    except httpx.RequestError as erro:
+        print("❌ Erro de conexão ao consultar updates do Telegram:", erro)
+        return False
 
-    dados = resposta.json()
+    try:
+        dados = resposta.json()
+    except ValueError:
+        print("❌ Telegram retornou JSON inválido ao consultar updates.")
+        return False
 
     if not dados.get("ok"):
         print(
             "❌ Não foi possível consultar updates."
         )
 
-        return
+        return False
 
     encontrados = {}
 
@@ -167,7 +194,10 @@ def descobrir_canais():
             "----------------------------"
         )
 
+    return True
+
 
 if __name__ == "__main__":
-    verificar_token()
-    descobrir_canais()
+    token_ok = verificar_token()
+    canais_ok = descobrir_canais() if token_ok else False
+    raise SystemExit(0 if token_ok and canais_ok else 1)

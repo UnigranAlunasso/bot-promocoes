@@ -85,13 +85,23 @@ def chamar_api(
         f"{metodo}"
     )
 
-    resposta = httpx.post(
-        url,
-        data=dados or {},
-        timeout=15
-    )
+    try:
+        resposta = httpx.post(
+            url,
+            data=dados or {},
+            timeout=15
+        )
+    except httpx.TimeoutException as erro:
+        raise RuntimeError("Timeout ao chamar a API do Telegram.") from erro
+    except httpx.RequestError as erro:
+        raise RuntimeError(
+            f"Erro de conexão ao chamar a API do Telegram: {erro}"
+        ) from erro
 
-    resultado = resposta.json()
+    try:
+        resultado = resposta.json()
+    except ValueError as erro:
+        raise RuntimeError("Telegram retornou JSON inválido.") from erro
 
     if not resultado.get("ok"):
         descricao = resultado.get(
@@ -167,13 +177,16 @@ def verificar_destino():
 # ============================================================
 
 def enviar_teste():
-    validar_configuracao()
+    try:
+        validar_configuracao()
+        bot, chat = verificar_destino()
+    except RuntimeError as erro:
+        print("❌ Teste técnico bloqueado:", erro)
+        return False
 
     print(
         "\nTESTE CONTROLADO DO TELEGRAM\n"
     )
-
-    bot, chat = verificar_destino()
 
     print(
         "Bot:",
@@ -209,15 +222,19 @@ def enviar_teste():
             "❌ Teste cancelado."
         )
 
-        return
+        return True
 
-    resultado = chamar_api(
-        "sendMessage",
-        {
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": mensagem
-        }
-    )
+    try:
+        resultado = chamar_api(
+            "sendMessage",
+            {
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": mensagem
+            }
+        )
+    except RuntimeError as erro:
+        print("❌ Não foi possível enviar a mensagem técnica:", erro)
+        return False
 
     mensagem_id = resultado.get(
         "message_id"
@@ -264,6 +281,8 @@ def enviar_teste():
         "⚠️ Agora volte TELEGRAM_TESTE_ATIVO para false."
     )
 
+    return True
+
 
 if __name__ == "__main__":
-    enviar_teste()
+    raise SystemExit(0 if enviar_teste() else 1)

@@ -618,7 +618,8 @@ def mostrar_novos_pendentes(
 def executar_script(
     caminho,
     nome,
-    timeout=300
+    timeout=300,
+    argumentos=None,
 ):
     if not caminho.exists():
         print(
@@ -649,11 +650,13 @@ def executar_script(
     )
 
     try:
+        comando = [
+            sys.executable,
+            str(caminho),
+        ] + list(argumentos or ())
+
         resultado = subprocess.run(
-            [
-                sys.executable,
-                str(caminho)
-            ],
+            comando,
             cwd=str(
                 BASE_DIR
             ),
@@ -787,7 +790,8 @@ def executar_radar():
         (
             ARQUIVO_COLETOR_TENDENCIAS,
             "COLETA DE TENDÊNCIAS",
-            120
+            120,
+            ("--banco-producao",),
         ),
         (
             ARQUIVO_FILTRO_TENDENCIAS,
@@ -811,11 +815,15 @@ def executar_radar():
         )
     ]
 
-    for caminho, nome, timeout in etapas:
+    for etapa in etapas:
+        caminho, nome, timeout = etapa[:3]
+        argumentos = etapa[3] if len(etapa) > 3 else None
+
         sucesso = executar_script(
             caminho,
             nome,
-            timeout=timeout
+            timeout=timeout,
+            argumentos=argumentos,
         )
 
         if not sucesso:

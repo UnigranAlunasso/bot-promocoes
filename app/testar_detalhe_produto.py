@@ -10,22 +10,33 @@ ACCESS_TOKEN = os.getenv("MERCADO_LIVRE_ACCESS_TOKEN")
 
 
 def buscar_detalhe_produto(product_id):
+    if not ACCESS_TOKEN:
+        print("❌ MERCADO_LIVRE_ACCESS_TOKEN não encontrado.")
+        return False
+
     headers = {
         "Authorization": f"Bearer {ACCESS_TOKEN}"
     }
 
-    resposta = httpx.get(
-        f"{BASE_URL}/products/{product_id}",
-        headers=headers,
-        timeout=20
-    )
+    try:
+        resposta = httpx.get(
+            f"{BASE_URL}/products/{product_id}",
+            headers=headers,
+            timeout=20
+        )
+    except httpx.TimeoutException:
+        print("❌ Timeout ao consultar detalhes do produto.")
+        return False
+    except httpx.RequestError as erro:
+        print("❌ Erro de conexão ao consultar detalhes do produto:", erro)
+        return False
 
     print("Status:", resposta.status_code)
 
     if resposta.status_code != 200:
         print("Erro:")
         print(resposta.text)
-        return
+        return False
 
     produto = resposta.json()
 
@@ -48,6 +59,8 @@ def buscar_detalhe_produto(product_id):
     else:
         print("\nNenhuma oferta vencedora encontrada.")
 
+    return True
+
 
 if __name__ == "__main__":
-    buscar_detalhe_produto("MLB57081243")
+    raise SystemExit(0 if buscar_detalhe_produto("MLB57081243") else 1)

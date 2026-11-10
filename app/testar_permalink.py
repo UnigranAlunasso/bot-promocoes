@@ -56,17 +56,24 @@ def consultar_permalink(
         "items/bulk"
     )
 
-    resposta = httpx.get(
-        url,
-        params={
-            "ids": item_id
-        },
-        headers={
-            "Authorization":
-                f"Bearer {ACCESS_TOKEN}"
-        },
-        timeout=20
-    )
+    try:
+        resposta = httpx.get(
+            url,
+            params={
+                "ids": item_id
+            },
+            headers={
+                "Authorization":
+                    f"Bearer {ACCESS_TOKEN}"
+            },
+            timeout=20
+        )
+    except httpx.TimeoutException:
+        print("❌ Timeout ao consultar permalink.")
+        return False
+    except httpx.RequestError as erro:
+        print("❌ Erro de conexão ao consultar permalink:", erro)
+        return False
 
     print(
         "Status HTTP:",
@@ -78,11 +85,8 @@ def consultar_permalink(
             "\n❌ API não permitiu a consulta."
         )
 
-        print(
-            resposta.text
-        )
-
-        return
+        print(resposta.text[:500])
+        return False
 
     try:
         dados = resposta.json()
@@ -92,7 +96,7 @@ def consultar_permalink(
             "❌ A resposta não é JSON."
         )
 
-        return
+        return False
 
     if not isinstance(
         dados,
@@ -106,14 +110,14 @@ def consultar_permalink(
             dados
         )
 
-        return
+        return False
 
     if not dados:
         print(
             "\n❌ Nenhum item retornado."
         )
 
-        return
+        return False
 
     primeiro = dados[0]
 
@@ -173,7 +177,7 @@ def consultar_permalink(
             primeiro
         )
 
-        return
+        return False
 
     # ========================================================
     # DADOS
@@ -234,6 +238,8 @@ def consultar_permalink(
             "mas não trouxe permalink."
         )
 
+    return True
+
 
 # ============================================================
 # EXECUTAR
@@ -250,7 +256,7 @@ def executar():
             "não encontrado."
         )
 
-        return
+        return False
 
     try:
         fila_id = int(
@@ -264,7 +270,7 @@ def executar():
             "❌ ID inválido."
         )
 
-        return
+        return False
 
     item = buscar_item_fila(
         fila_id
@@ -275,7 +281,7 @@ def executar():
             "❌ Item não encontrado."
         )
 
-        return
+        return False
 
     item_id, produto = item
 
@@ -297,10 +303,10 @@ def executar():
 
     print()
 
-    consultar_permalink(
+    return consultar_permalink(
         item_id
     )
 
 
 if __name__ == "__main__":
-    executar()
+    raise SystemExit(0 if executar() else 1)

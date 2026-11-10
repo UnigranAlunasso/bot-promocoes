@@ -1,4 +1,5 @@
 from pathlib import Path
+import argparse
 import re
 import shutil
 
@@ -30,11 +31,14 @@ def substituir_funcao(texto, nome, novo):
     return novo_texto
 
 
-def main():
+def main(aplicar=False):
+    if not aplicar:
+        print("🔒 Patch não aplicado. Use --aplicar para autorizar a reescrita do código.")
+        return 2
+
     if not ARQUIVO.exists():
-        raise SystemExit(
-            "❌ Arquivo não encontrado: " + str(ARQUIVO)
-        )
+        print("❌ Arquivo não encontrado:", ARQUIVO)
+        return 1
 
     original = ARQUIVO.read_text(encoding="utf-8")
 
@@ -79,7 +83,13 @@ def main():
     print("✅ Prioridade: A[href^='#'], chatlist-chat e row-clickable.")
     print("✅ Sintaxe do arquivo validada.")
     print("Backup:", BACKUP)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(
+        description="Aplica patch manual no analisador do Telegram."
+    )
+    parser.add_argument("--aplicar", action="store_true")
+    argumentos = parser.parse_args()
+    raise SystemExit(main(aplicar=argumentos.aplicar))

@@ -43,13 +43,23 @@ def chamar_api(metodo, params=None):
         f"{metodo}"
     )
 
-    resposta = httpx.get(
-        url,
-        params=params,
-        timeout=15
-    )
+    try:
+        resposta = httpx.get(
+            url,
+            params=params,
+            timeout=15
+        )
+    except httpx.TimeoutException as erro:
+        raise RuntimeError("Timeout ao chamar a API do Telegram.") from erro
+    except httpx.RequestError as erro:
+        raise RuntimeError(
+            f"Erro de conexão ao chamar a API do Telegram: {erro}"
+        ) from erro
 
-    dados = resposta.json()
+    try:
+        dados = resposta.json()
+    except ValueError as erro:
+        raise RuntimeError("Telegram retornou JSON inválido.") from erro
 
     if not dados.get("ok"):
         descricao = dados.get(
@@ -69,7 +79,11 @@ def chamar_api(metodo, params=None):
 # ============================================================
 
 def testar():
-    validar_configuracao()
+    try:
+        validar_configuracao()
+    except RuntimeError as erro:
+        print("❌ Configuração inválida:", erro)
+        return False
 
     print(
         "\nTESTE DE PERMISSÕES DO TELEGRAM\n"
@@ -79,9 +93,19 @@ def testar():
     # DESCOBRIR O BOT
     # --------------------------------------------------------
 
-    bot = chamar_api(
-        "getMe"
-    )
+    try:
+        bot = chamar_api("getMe")
+        chat = chamar_api(
+            "getChat",
+            {"chat_id": TELEGRAM_CHAT_ID},
+        )
+        administradores = chamar_api(
+            "getChatAdministrators",
+            {"chat_id": TELEGRAM_CHAT_ID},
+        )
+    except RuntimeError as erro:
+        print("❌ Não foi possível verificar permissões:", erro)
+        return False
 
     bot_id = bot["id"]
 
@@ -96,13 +120,6 @@ def testar():
     # --------------------------------------------------------
     # CONFERIR CANAL
     # --------------------------------------------------------
-
-    chat = chamar_api(
-        "getChat",
-        {
-            "chat_id": TELEGRAM_CHAT_ID
-        }
-    )
 
     print()
 
@@ -126,13 +143,6 @@ def testar():
     # PROCURAR BOT ENTRE OS ADMINS
     # --------------------------------------------------------
 
-    administradores = chamar_api(
-        "getChatAdministrators",
-        {
-            "chat_id": TELEGRAM_CHAT_ID
-        }
-    )
-
     admin_bot = None
 
     for admin in administradores:
@@ -152,7 +162,7 @@ def testar():
             "❌ Bot não aparece como administrador."
         )
 
-        return
+        return False
 
     print(
         "✅ Bot é administrador do canal."
@@ -244,7 +254,7 @@ def testar():
             "❌ FALHA: bot não pode publicar."
         )
 
-        return
+        return False
 
     permissoes_extras = []
 
@@ -296,6 +306,8 @@ def testar():
         "ℹ️ Nenhuma mensagem foi enviada."
     )
 
+    return True
+
 
 if __name__ == "__main__":
-    testar()
+    raise SystemExit(0 if testar() else 1)
