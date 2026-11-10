@@ -75,6 +75,8 @@ def carregar(nome, modulos=None, ambiente=None):
         "MERCADO_LIVRE_REDIRECT_URI": "https://mock.local/callback",
         "TELEGRAM_BOT_TOKEN": "bot-sintetico",
         "TELEGRAM_CHAT_ID_AUTORIZADO": "canal-sintetico",
+        "TELEGRAM_TESTE_BOT_TOKEN": "bot-teste-sintetico",
+        "TELEGRAM_TESTE_CHAT_ID_AUTORIZADO": "canal-tecnico-sintetico",
         "TELEGRAM_TESTE_ATIVO": "true",
         "MODO_SIMULACAO": "true",
         "PUBLICACAO_ATIVA": "false",
@@ -249,7 +251,7 @@ class ScriptsManuaisIsoladosTest(unittest.TestCase):
         seguranca = types.ModuleType("seguranca_publicacao")
         seguranca.modo_simulacao = lambda: True
         seguranca.publicacao_ativa = lambda: False
-        seguranca.registrar_auditoria = lambda *args, **kwargs: None
+        seguranca.registrar_teste_tecnico = lambda *args, **kwargs: None
 
         namespace = carregar(
             "testar_permissoes_telegram.py",
@@ -267,7 +269,7 @@ class ScriptsManuaisIsoladosTest(unittest.TestCase):
             },
         )
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(namespace["enviar_teste"]())
+            self.assertFalse(namespace["enviar_teste"]("ENVIAR_TESTE"))
 
         namespace = carregar(
             "descobrir_chat_id.py",

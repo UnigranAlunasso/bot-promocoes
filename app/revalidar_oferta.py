@@ -6,6 +6,7 @@ import httpx
 from dotenv import load_dotenv
 
 from renovar_token import garantir_token_valido
+from caminhos import resolver_caminho_banco
 
 
 # ============================================================
@@ -16,11 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 ENV_PATH = BASE_DIR / ".env"
 
-CAMINHO_BANCO = (
-    BASE_DIR
-    / "data"
-    / "promocoes.db"
-)
+CAMINHO_BANCO = resolver_caminho_banco()
 
 
 load_dotenv(

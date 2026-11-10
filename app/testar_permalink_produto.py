@@ -3,11 +3,12 @@ import sqlite3
 
 import httpx
 from dotenv import load_dotenv
+from caminhos import resolver_caminho_banco
 
 
 load_dotenv()
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 ACCESS_TOKEN = os.getenv(
     "MERCADO_LIVRE_ACCESS_TOKEN"

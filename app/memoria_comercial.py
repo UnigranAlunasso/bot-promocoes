@@ -1,7 +1,8 @@
 import sqlite3
 
+from caminhos import resolver_caminho_banco
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 MIN_PUBLICACOES_GERAL = 20
 MIN_PUBLICACOES_PADRAO = 5

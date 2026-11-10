@@ -1,8 +1,34 @@
 import sqlite3
 from datetime import datetime, timedelta
 
+from caminhos import (
+    exigir_banco_existente,
+    resolver_caminho_banco,
+)
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
+
+
+def _indice_fila_item_data_valido(cursor):
+    """Verifica a garantia efetiva contra duplicidade operacional."""
+
+    for indice in cursor.execute(
+        "PRAGMA index_list(fila_publicacao)"
+    ).fetchall():
+        if indice[1] != "ux_fila_item_data":
+            continue
+        if not indice[2] or (len(indice) > 4 and indice[4]):
+            return False
+        nome = indice[1].replace("'", "''")
+        colunas = [
+            linha[2]
+            for linha in cursor.execute(
+                f"PRAGMA index_xinfo('{nome}')"
+            )
+            if linha[5] == 1
+        ]
+        return colunas == ["item_id", "data_operacional"]
+    return False
 
 
 # ============================================================
@@ -41,130 +67,34 @@ def data_operacional_ontem():
 # ============================================================
 
 def criar_tabela_fila():
-    conexao = sqlite3.connect(
+    """Compatibilidade: exige a estrutura instalada pela migração explícita."""
+
+    caminho = exigir_banco_existente(
         CAMINHO_BANCO
     )
-
-    cursor = conexao.cursor()
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS fila_publicacao (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-            fonte TEXT NOT NULL,
-
-            categoria TEXT,
-            termo TEXT,
-
-            product_id TEXT,
-            item_id TEXT NOT NULL,
-
-            produto TEXT NOT NULL,
-
-            preco REAL NOT NULL,
-
-            trend_score REAL,
-            deal_score REAL,
-            confianca REAL,
-            opportunity_score REAL,
-
-            affiliate_url TEXT,
-
-            status TEXT NOT NULL
-                DEFAULT 'aguardando_afiliado',
-
-            criado_em DATETIME
-                DEFAULT CURRENT_TIMESTAMP,
-
-            data_operacional TEXT,
-
-            origem_oportunidade TEXT
-                DEFAULT 'hoje',
-
-            carryover_de_id INTEGER
-        )
-    """)
-
-    # ========================================================
-    # MIGRAÇÃO DE BANCO ANTIGO
-    # ========================================================
-
-    cursor.execute(
-        "PRAGMA table_info(fila_publicacao)"
+    conexao = sqlite3.connect(
+        caminho.as_uri() + "?mode=ro",
+        uri=True,
     )
 
-    colunas = {
-        linha[1]
-        for linha in cursor.fetchall()
-    }
+    try:
+        cursor = conexao.cursor()
+        tabela = cursor.execute("""
+            SELECT 1
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'fila_publicacao'
+            LIMIT 1
+        """).fetchone()
+        if not tabela or not _indice_fila_item_data_valido(cursor):
+            raise RuntimeError(
+                "Fila de publicação não migrada ou sem UNIQUE(item_id, "
+                "data_operacional) não parcial. Execute "
+                "migrar_publicacao.py --aplicar antes de inserir candidatos."
+            )
 
-    if "data_operacional" not in colunas:
-        cursor.execute("""
-            ALTER TABLE fila_publicacao
-            ADD COLUMN data_operacional TEXT
-        """)
-
-    if "origem_oportunidade" not in colunas:
-        cursor.execute("""
-            ALTER TABLE fila_publicacao
-            ADD COLUMN origem_oportunidade TEXT
-                DEFAULT 'hoje'
-        """)
-
-    if "carryover_de_id" not in colunas:
-        cursor.execute("""
-            ALTER TABLE fila_publicacao
-            ADD COLUMN carryover_de_id INTEGER
-        """)
-
-    hoje = data_operacional_atual()
-
-    # Registros antigos recebem a data em que foram criados.
-    cursor.execute("""
-        UPDATE fila_publicacao
-
-        SET data_operacional = COALESCE(
-            DATE(criado_em),
-            ?
-        )
-
-        WHERE data_operacional IS NULL
-           OR TRIM(data_operacional) = ''
-    """, (
-        hoje,
-    ))
-
-    cursor.execute("""
-        UPDATE fila_publicacao
-
-        SET origem_oportunidade = 'hoje'
-
-        WHERE origem_oportunidade IS NULL
-           OR TRIM(origem_oportunidade) = ''
-    """)
-
-    cursor.execute("""
-        CREATE INDEX IF NOT EXISTS
-            idx_fila_item_data
-
-        ON fila_publicacao (
-            item_id,
-            data_operacional
-        )
-    """)
-
-    cursor.execute("""
-        CREATE INDEX IF NOT EXISTS
-            idx_fila_data_score
-
-        ON fila_publicacao (
-            data_operacional,
-            opportunity_score
-        )
-    """)
-
-    conexao.commit()
-    conexao.close()
+    finally:
+        conexao.close()
 
 
 # ============================================================
@@ -199,7 +129,7 @@ def candidato_ja_existe(
     )
 
     conexao = sqlite3.connect(
-        CAMINHO_BANCO
+        exigir_banco_existente(CAMINHO_BANCO)
     )
 
     cursor = conexao.cursor()
@@ -267,20 +197,21 @@ def salvar_candidato_fila(
     }:
         origem_oportunidade = "hoje"
 
-    if candidato_ja_existe(
-        item_id=item_id,
-        preco=preco,
-        data_operacional=data_operacional
-    ):
-        return False
-
     conexao = sqlite3.connect(
-        CAMINHO_BANCO
+        exigir_banco_existente(CAMINHO_BANCO),
+        timeout=10,
+    )
+    conexao.execute(
+        "PRAGMA busy_timeout = 10000"
     )
 
-    cursor = conexao.cursor()
+    try:
+        cursor = conexao.cursor()
 
-    cursor.execute("""
+        # O índice único é a autoridade de concorrência. A cláusula de
+        # conflito explicita preserva erros de integridade que não são a
+        # duplicidade esperada de item + dia operacional.
+        cursor.execute("""
         INSERT INTO fila_publicacao (
             fonte,
             categoria,
@@ -317,7 +248,8 @@ def salvar_candidato_fila(
             ?,
             ?
         )
-    """, (
+        ON CONFLICT(item_id, data_operacional) DO NOTHING
+        """, (
         "mercado_livre",
         categoria,
         termo,
@@ -332,12 +264,18 @@ def salvar_candidato_fila(
         data_operacional,
         origem_oportunidade,
         carryover_de_id
-    ))
+        ))
 
-    conexao.commit()
-    conexao.close()
+        inseriu = cursor.rowcount == 1
+        conexao.commit()
+        return inseriu
 
-    return True
+    except Exception:
+        conexao.rollback()
+        raise
+
+    finally:
+        conexao.close()
 
 
 # ============================================================
@@ -369,7 +307,7 @@ def buscar_campeao_dia_anterior():
     ontem = data_operacional_ontem()
 
     conexao = sqlite3.connect(
-        CAMINHO_BANCO
+        exigir_banco_existente(CAMINHO_BANCO)
     )
 
     conexao.row_factory = sqlite3.Row
@@ -439,7 +377,7 @@ def listar_fila():
     criar_tabela_fila()
 
     conexao = sqlite3.connect(
-        CAMINHO_BANCO
+        exigir_banco_existente(CAMINHO_BANCO)
     )
 
     cursor = conexao.cursor()

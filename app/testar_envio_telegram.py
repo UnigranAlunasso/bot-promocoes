@@ -1,102 +1,84 @@
+"""Teste técnico isolado do Telegram, sem acesso à fila de promoções."""
+
+import argparse
 import os
 
 import httpx
 from dotenv import load_dotenv
 
 from seguranca_publicacao import (
-    registrar_auditoria,
     modo_simulacao,
-    publicacao_ativa
+    publicacao_ativa,
+    registrar_teste_tecnico,
 )
 
 
 load_dotenv()
 
 
-TELEGRAM_BOT_TOKEN = os.getenv(
-    "TELEGRAM_BOT_TOKEN"
+MENSAGEM_TECNICA = (
+    "✅ Teste técnico controlado do bot.\n\n"
+    "Nenhuma promoção foi publicada."
 )
 
-TELEGRAM_CHAT_ID = os.getenv(
-    "TELEGRAM_CHAT_ID_AUTORIZADO"
-)
 
-TELEGRAM_TESTE_ATIVO = (
-    os.getenv(
-        "TELEGRAM_TESTE_ATIVO",
-        "false"
-    )
-    .strip()
-    .lower()
-    in {
-        "true",
-        "1",
-        "sim",
-        "yes",
-        "on"
+def _ler_booleano(nome, padrao=False):
+    valor = os.getenv(nome)
+    if valor is None:
+        return padrao
+    return valor.strip().lower() in {"true", "1", "sim", "yes", "on"}
+
+
+def configuracao_teste():
+    """Lê somente a configuração exclusiva do teste, sem imprimi-la."""
+
+    return {
+        "token": os.getenv("TELEGRAM_TESTE_BOT_TOKEN", "").strip(),
+        "destino": os.getenv("TELEGRAM_TESTE_CHAT_ID_AUTORIZADO", "").strip(),
+        "destino_producao": os.getenv(
+            "TELEGRAM_CHAT_ID_AUTORIZADO",
+            "",
+        ).strip(),
+        "ativo": _ler_booleano("TELEGRAM_TESTE_ATIVO", False),
     }
-)
 
-
-# ============================================================
-# VALIDAR CONFIGURAÇÃO
-# ============================================================
 
 def validar_configuracao():
-    if not TELEGRAM_BOT_TOKEN:
-        raise RuntimeError(
-            "TELEGRAM_BOT_TOKEN não encontrado."
-        )
+    configuracao = configuracao_teste()
 
-    if not TELEGRAM_CHAT_ID:
-        raise RuntimeError(
-            "TELEGRAM_CHAT_ID_AUTORIZADO não encontrado."
-        )
+    if not configuracao["token"]:
+        return False, "TELEGRAM_TESTE_BOT_TOKEN não configurado."
 
-    # O sistema normal de promoções TEM que continuar travado.
+    if not configuracao["destino"]:
+        return False, "TELEGRAM_TESTE_CHAT_ID_AUTORIZADO não configurado."
+
+    if configuracao["destino"] == configuracao["destino_producao"]:
+        return False, "O destino técnico não pode ser o destino de produção."
+
     if not modo_simulacao():
-        raise RuntimeError(
-            "MODO_SIMULACAO precisa continuar true."
-        )
+        return False, "MODO_SIMULACAO precisa continuar true."
 
     if publicacao_ativa():
-        raise RuntimeError(
-            "PUBLICACAO_ATIVA precisa continuar false."
-        )
+        return False, "PUBLICACAO_ATIVA precisa continuar false."
 
-    # Trava exclusiva do teste
-    if not TELEGRAM_TESTE_ATIVO:
-        raise RuntimeError(
-            "TELEGRAM_TESTE_ATIVO está false."
-        )
+    if not configuracao["ativo"]:
+        return False, "TELEGRAM_TESTE_ATIVO está false."
+
+    return True, "Configuração técnica aprovada."
 
 
-# ============================================================
-# API TELEGRAM
-# ============================================================
+def chamar_api(metodo, dados=None):
+    """Chamada só após opt-in; não expõe URL, token ou resposta sensível."""
 
-def chamar_api(
-    metodo,
-    dados=None
-):
-    url = (
-        "https://api.telegram.org/"
-        f"bot{TELEGRAM_BOT_TOKEN}/"
-        f"{metodo}"
-    )
+    configuracao = configuracao_teste()
+    url = f"https://api.telegram.org/bot{configuracao['token']}/{metodo}"
 
     try:
-        resposta = httpx.post(
-            url,
-            data=dados or {},
-            timeout=15
-        )
+        resposta = httpx.post(url, data=dados or {}, timeout=15)
     except httpx.TimeoutException as erro:
         raise RuntimeError("Timeout ao chamar a API do Telegram.") from erro
     except httpx.RequestError as erro:
-        raise RuntimeError(
-            f"Erro de conexão ao chamar a API do Telegram: {erro}"
-        ) from erro
+        raise RuntimeError("Erro de conexão ao chamar a API do Telegram.") from erro
 
     try:
         resultado = resposta.json()
@@ -104,185 +86,94 @@ def chamar_api(
         raise RuntimeError("Telegram retornou JSON inválido.") from erro
 
     if not resultado.get("ok"):
-        descricao = resultado.get(
-            "description",
-            "Erro desconhecido."
-        )
-
-        raise RuntimeError(
-            f"Telegram respondeu: {descricao}"
-        )
+        raise RuntimeError("A API do Telegram recusou a operação técnica.")
 
     return resultado["result"]
 
 
-# ============================================================
-# CONFIRMAR BOT E CANAL
-# ============================================================
+def verificar_destino(destino):
+    """Confere bot e permissão antes da única mensagem técnica permitida."""
 
-def verificar_destino():
-    bot = chamar_api(
-        "getMe"
-    )
-
-    chat = chamar_api(
-        "getChat",
-        {
-            "chat_id": TELEGRAM_CHAT_ID
-        }
-    )
-
+    bot = chamar_api("getMe")
+    _ = chamar_api("getChat", {"chat_id": destino})
     administradores = chamar_api(
         "getChatAdministrators",
-        {
-            "chat_id": TELEGRAM_CHAT_ID
-        }
+        {"chat_id": destino},
     )
 
-    bot_id = bot["id"]
-
-    admin_bot = None
-
-    for admin in administradores:
-        usuario = admin.get(
-            "user",
-            {}
-        )
-
-        if usuario.get("id") == bot_id:
-            admin_bot = admin
-            break
-
-    if not admin_bot:
-        raise RuntimeError(
-            "Bot não é administrador do canal."
-        )
-
-    if not admin_bot.get(
-        "can_post_messages",
-        False
-    ):
-        raise RuntimeError(
-            "Bot não possui permissão para publicar."
-        )
-
-    return (
-        bot,
-        chat
-    )
-
-
-# ============================================================
-# ENVIAR TESTE
-# ============================================================
-
-def enviar_teste():
-    try:
-        validar_configuracao()
-        bot, chat = verificar_destino()
-    except RuntimeError as erro:
-        print("❌ Teste técnico bloqueado:", erro)
-        return False
-
-    print(
-        "\nTESTE CONTROLADO DO TELEGRAM\n"
-    )
-
-    print(
-        "Bot:",
-        f"@{bot.get('username')}"
-    )
-
-    print(
-        "Canal:",
-        chat.get("title")
-    )
-
-    print()
-
-    print(
-        "🔒 Sistema de promoções continua bloqueado."
-    )
-
-    print(
-        "🔒 Este script só pode enviar a mensagem técnica."
-    )
-
-    mensagem = (
-        "✅ Teste técnico do bot concluído.\n\n"
-        "Canal conectado com sucesso."
-    )
-
-    confirmacao = input(
-        "\nEnviar mensagem de TESTE para o canal? (s/n): "
-    ).strip().lower()
-
-    if confirmacao != "s":
-        print(
-            "❌ Teste cancelado."
-        )
-
-        return True
-
-    try:
-        resultado = chamar_api(
-            "sendMessage",
-            {
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": mensagem
-            }
-        )
-    except RuntimeError as erro:
-        print("❌ Não foi possível enviar a mensagem técnica:", erro)
-        return False
-
-    mensagem_id = resultado.get(
-        "message_id"
-    )
-
-    registrar_auditoria(
-        fila_id=None,
-        canal="telegram",
-        destino=TELEGRAM_CHAT_ID,
-        acao="teste_tecnico_enviado",
-        motivo=(
-            f"Mensagem técnica enviada. "
-            f"message_id={mensagem_id}"
+    bot_id = bot.get("id")
+    administrador = next(
+        (
+            item
+            for item in administradores
+            if item.get("user", {}).get("id") == bot_id
         ),
-        mensagem=mensagem
+        None,
     )
 
-    print(
-        "\n✅ TESTE ENVIADO COM SUCESSO."
-    )
+    if not administrador or not administrador.get("can_post_messages", False):
+        raise RuntimeError("O bot de teste não possui permissão para publicar.")
 
-    print(
-        "Message ID:",
-        mensagem_id
-    )
 
-    print()
+def enviar_teste(confirmacao_humana=None):
+    """Envia só a mensagem fixa após ativação e confirmação humanas."""
 
-    print(
-        "🔒 Nenhuma promoção foi enviada."
-    )
+    valido, motivo = validar_configuracao()
+    if not valido:
+        print("Teste técnico bloqueado:", motivo)
+        return False
 
-    print(
-        "🔒 PUBLICACAO_ATIVA continua false."
-    )
+    if confirmacao_humana is None:
+        confirmacao_humana = input(
+            "Digite ENVIAR_TESTE para enviar a mensagem técnica: "
+        ).strip()
 
-    print(
-        "🔒 MODO_SIMULACAO continua true."
-    )
+    if confirmacao_humana != "ENVIAR_TESTE":
+        print("Teste técnico cancelado.")
+        return False
 
-    print()
+    destino = configuracao_teste()["destino"]
 
-    print(
-        "⚠️ Agora volte TELEGRAM_TESTE_ATIVO para false."
-    )
+    try:
+        verificar_destino(destino)
+        chamar_api(
+            "sendMessage",
+            {"chat_id": destino, "text": MENSAGEM_TECNICA},
+        )
+        registrar_teste_tecnico(
+            canal="telegram",
+            destino=destino,
+            acao="teste_tecnico_enviado",
+            mensagem=MENSAGEM_TECNICA,
+        )
+    except RuntimeError as erro:
+        print("Teste técnico não concluído:", erro)
+        return False
 
+    print("Teste técnico enviado e auditado fora da fila de promoções.")
     return True
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Teste técnico isolado do Telegram.",
+    )
+    parser.add_argument(
+        "--enviar-tecnico",
+        action="store_true",
+        help="Habilita o único caminho que envia a mensagem técnica fixa.",
+    )
+    argumentos = parser.parse_args(argv)
+
+    if not argumentos.enviar_tecnico:
+        print(
+            "Nenhuma chamada externa foi feita. Use --enviar-tecnico para "
+            "iniciar o teste técnico controlado."
+        )
+        return 0
+
+    return 0 if enviar_teste() else 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(0 if enviar_teste() else 1)
+    raise SystemExit(main())

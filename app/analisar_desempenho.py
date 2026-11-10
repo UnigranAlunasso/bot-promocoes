@@ -1,7 +1,8 @@
 import sqlite3
 
+from caminhos import resolver_caminho_banco
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 
 # ============================================================

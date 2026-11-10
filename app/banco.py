@@ -1,6 +1,9 @@
 import sqlite3
 
-CAMINHO_BANCO = "data/promocoes.db"
+from caminhos import resolver_caminho_banco
+
+
+CAMINHO_BANCO = resolver_caminho_banco()
 
 def salvar_oferta(
     product_id,

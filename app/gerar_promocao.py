@@ -12,9 +12,10 @@ from cupom_hunter import (
     buscar_cupons_aplicaveis,
     calcular_desconto
 )
+from caminhos import resolver_caminho_banco
 
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 MAX_CUPONS_MENSAGEM = 3
 

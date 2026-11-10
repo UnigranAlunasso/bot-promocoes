@@ -1,8 +1,9 @@
 import sqlite3
 import unicodedata
 
+from caminhos import resolver_caminho_banco
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 
 REGRAS_CATEGORIAS = {

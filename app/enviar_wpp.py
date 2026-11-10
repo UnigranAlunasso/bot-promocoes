@@ -18,14 +18,29 @@ from afiliado import (
 )
 
 from seguranca_publicacao import (
+    BloqueioPublicacaoOcupado,
+    adquirir_bloqueio_publicacao,
+    cancelar_reserva_publicacao,
+    confirmar_publicacao,
+    garantir_tabelas_seguranca,
+    iniciar_envio_publicacao,
     ja_foi_publicado,
+    marcar_publicacao_incerta,
     registrar_auditoria,
-    registrar_envio_confirmado,
+    reservar_publicacao,
+    validar_conformidade_ml,
+    validar_destino_publicacao,
     validar_limite_horario,
     validar_link_afiliado,
     validar_mensagem,
+    validar_autorizacao_envio,
     validar_prova_afiliado_fila,
     validar_status,
+)
+
+from caminhos import (
+    exigir_banco_existente,
+    resolver_caminho_banco,
 )
 
 
@@ -37,11 +52,7 @@ BASE_DIR = Path(
     __file__
 ).resolve().parent.parent
 
-DB_PATH = (
-    BASE_DIR
-    / "data"
-    / "promocoes.db"
-)
+DB_PATH = resolver_caminho_banco()
 
 ENV_PATH = (
     BASE_DIR
@@ -190,7 +201,7 @@ def listar_mensagens_prontas():
     """
 
     conexao = sqlite3.connect(
-        DB_PATH
+        exigir_banco_existente(DB_PATH)
     )
 
     cursor = conexao.cursor()
@@ -280,7 +291,7 @@ def buscar_promocao(
     id_fila
 ):
     conexao = sqlite3.connect(
-        DB_PATH
+        exigir_banco_existente(DB_PATH)
     )
 
     cursor = conexao.cursor()
@@ -1915,6 +1926,17 @@ def validar_travas_envio_real(
             "WHATSAPP_MODO_SIMULACAO está ligado.",
         )
 
+    valido, motivo = validar_destino_publicacao(
+        CANAL,
+        GRUPO_AUTORIZADO,
+    )
+
+    if not valido:
+        return (
+            False,
+            motivo,
+        )
+
     if ja_foi_publicado(
         id_fila,
         CANAL,
@@ -1942,7 +1964,7 @@ def validar_travas_envio_real(
     )
 
 
-def enviar_mensagem_preparada(
+def validar_mensagem_preparada(
     sock,
     mensagem,
 ):
@@ -1981,6 +2003,41 @@ def enviar_mensagem_preparada(
             False,
             "O texto mudou antes do envio. Envio bloqueado.",
         )
+
+    return (
+        True,
+        "Mensagem preparada e conferida.",
+    )
+
+
+def enviar_mensagem_preparada(
+    sock,
+    mensagem,
+    fila_id=None,
+    token_reserva=None,
+    bloqueio=None,
+    validar_antes=True,
+):
+    # Mantém compatibilidade para chamadores antigos, mas o fluxo protegido
+    # valida antes de marcar o estado enviando e usa validar_antes=False.
+    autorizado, motivo = validar_autorizacao_envio(
+        fila_id,
+        CANAL,
+        GRUPO_AUTORIZADO,
+        token_reserva,
+        bloqueio,
+    )
+    if not autorizado:
+        return False, motivo
+
+    if validar_antes:
+        valido, motivo = validar_mensagem_preparada(
+            sock,
+            mensagem,
+        )
+
+        if not valido:
+            return False, motivo
 
     cdp(
         sock,
@@ -2075,6 +2132,104 @@ def processar_whatsapp(
 
         return False
 
+    # Em condições bloqueadas não há motivo para abrir o navegador. A
+    # simulação é inteiramente local e não acessa o grupo do WhatsApp.
+    if (
+        whatsapp_modo_simulacao()
+        or not whatsapp_publicacao_ativa()
+    ):
+        print(
+            "\n================================"
+        )
+
+        print(
+            "🧪 SIMULAÇÃO WHATSAPP"
+        )
+
+        print(
+            "================================"
+        )
+
+        print(
+            "ID:",
+            id_fila,
+        )
+
+        print(
+            "Produto:",
+            produto,
+        )
+
+        print(
+            "Grupo autorizado:",
+            GRUPO_AUTORIZADO,
+        )
+
+        print(
+            "\n📤 SERIA ENVIADO:\n"
+        )
+
+        print(
+            mensagem_final,
+        )
+
+        print(
+            "🔒 NADA FOI ENVIADO E O NAVEGADOR NÃO FOI ABERTO."
+        )
+
+        return True
+
+    valido, motivo = validar_travas_envio_real(
+        id_fila,
+    )
+
+    if not valido:
+        print(
+            "\n❌ ENVIO REAL BLOQUEADO"
+        )
+
+        print(
+            "Motivo:",
+            motivo,
+        )
+
+        registrar_auditoria(
+            fila_id=id_fila,
+            canal=CANAL,
+            destino=GRUPO_AUTORIZADO,
+            acao="whatsapp_bloqueado",
+            motivo=motivo,
+            mensagem=mensagem_final,
+        )
+
+        return False
+
+    valido, motivo = validar_conformidade_ml(
+        affiliate_url,
+        CANAL,
+    )
+
+    if not valido:
+        print(
+            "\n❌ ENVIO REAL BLOQUEADO"
+        )
+
+        print(
+            "Motivo:",
+            motivo,
+        )
+
+        registrar_auditoria(
+            fila_id=id_fila,
+            canal=CANAL,
+            destino=GRUPO_AUTORIZADO,
+            acao="whatsapp_bloqueado",
+            motivo=motivo,
+            mensagem=mensagem_final,
+        )
+
+        return False
+
     print(
         "\n🔒 Afiliado e mensagem validados."
     )
@@ -2097,6 +2252,8 @@ def processar_whatsapp(
         )
 
         return False
+
+    bloqueio = None
 
     try:
         pronto, motivo = esperar_interface(
@@ -2122,100 +2279,6 @@ def processar_whatsapp(
         if not encontrou:
             print(
                 "\n❌ GRUPO NÃO CONFIRMADO."
-            )
-
-            print(
-                "Motivo:",
-                motivo,
-            )
-
-            return False
-
-        # Se qualquer uma das duas travas estiver em modo seguro,
-        # continua funcionando exatamente como simulação.
-        if (
-            whatsapp_modo_simulacao()
-            or not whatsapp_publicacao_ativa()
-        ):
-            print(
-                "\n================================"
-            )
-
-            print(
-                "🧪 SIMULAÇÃO WHATSAPP"
-            )
-
-            print(
-                "================================"
-            )
-
-            print(
-                "ID:",
-                id_fila,
-            )
-
-            print(
-                "Produto:",
-                produto,
-            )
-
-            print(
-                "Grupo autorizado:",
-                GRUPO_AUTORIZADO,
-            )
-
-            print(
-                "Link afiliado:",
-                affiliate_url,
-            )
-
-            print(
-                "\n📤 SERIA ENVIADO:\n"
-            )
-
-            print(
-                mensagem_final
-            )
-
-            print(
-                "\n================================"
-            )
-
-            print(
-                "✅ Grupo exato localizado."
-            )
-
-            print(
-                "✅ Prova forte do afiliado: OK."
-            )
-
-            print(
-                "✅ Mensagem: OK."
-            )
-
-            print(
-                "🔒 NADA FOI ENVIADO."
-            )
-
-            print(
-                "🔒 WHATSAPP_PUBLICACAO_ATIVA:",
-                whatsapp_publicacao_ativa(),
-            )
-
-            print(
-                "🔒 WHATSAPP_MODO_SIMULACAO:",
-                whatsapp_modo_simulacao(),
-            )
-
-            return True
-
-        valido, motivo = validar_travas_envio_real(
-            id_fila
-        )
-
-        if not valido:
-            print(
-                "\n❌ ENVIO REAL BLOQUEADO"
             )
 
             print(
@@ -2286,33 +2349,8 @@ def processar_whatsapp(
             "no WhatsApp, mas ainda NÃO foi enviada."
         )
 
-        confirmacao = input(
-            "\nDigite PUBLICAR para enviar: "
-        ).strip()
-
-        if confirmacao != "PUBLICAR":
-            limpar_compositor(
-                sock
-            )
-
-            print(
-                "\n❌ Envio cancelado."
-            )
-
-            registrar_auditoria(
-                fila_id=id_fila,
-                canal=CANAL,
-                destino=GRUPO_AUTORIZADO,
-                acao="whatsapp_cancelado",
-                motivo=(
-                    "Confirmação PUBLICAR não fornecida."
-                ),
-                mensagem=mensagem_final,
-            )
-
-            return False
-
-        # Revalidação imediatamente antes do Enter.
+        # Revalidação imediatamente antes da reserva e do Enter. A própria
+        # reserva solicita a confirmação humana vinculada à mensagem exata.
         promocao_final = buscar_promocao(
             id_fila
         )
@@ -2357,14 +2395,20 @@ def processar_whatsapp(
 
             return False
 
-        enviado, motivo = enviar_mensagem_preparada(
-            sock,
-            mensagem_final,
+        reservado, motivo, token_reserva = reservar_publicacao(
+            fila_id=id_fila,
+            canal=CANAL,
+            destino=GRUPO_AUTORIZADO,
+            mensagem=mensagem_final,
         )
 
-        if not enviado:
+        if not reservado:
+            limpar_compositor(
+                sock
+            )
+
             print(
-                "\n❌ ENVIO INCONCLUSIVO"
+                "\n🔒 RESERVA DE PUBLICAÇÃO BLOQUEADA"
             )
 
             print(
@@ -2372,45 +2416,164 @@ def processar_whatsapp(
                 motivo,
             )
 
-            registrar_auditoria(
+            return False
+
+        try:
+            bloqueio = adquirir_bloqueio_publicacao(
+                id_fila,
+                CANAL,
+                GRUPO_AUTORIZADO,
+            )
+        except BloqueioPublicacaoOcupado:
+            cancelar_reserva_publicacao(
                 fila_id=id_fila,
                 canal=CANAL,
                 destino=GRUPO_AUTORIZADO,
-                acao="whatsapp_envio_inconclusivo",
-                motivo=motivo,
+                token_reserva=token_reserva,
+                motivo="Outro processo ainda controla esta publicação.",
                 mensagem=mensagem_final,
+            )
+            limpar_compositor(sock)
+            print("\n🔒 PUBLICAÇÃO JÁ ESTÁ EM PROCESSAMENTO.")
+            return False
+
+        # Esta checagem ainda ocorre antes do estado enviando e antes do
+        # Enter. Se falhar, é seguro invalidar a reserva sem classificar o
+        # resultado como incerto.
+        preparado, motivo = validar_mensagem_preparada(
+            sock,
+            mensagem_final,
+        )
+
+        if not preparado:
+            cancelar_reserva_publicacao(
+                fila_id=id_fila,
+                canal=CANAL,
+                destino=GRUPO_AUTORIZADO,
+                token_reserva=token_reserva,
+                motivo="Falha antes de iniciar o envio externo do WhatsApp.",
+                mensagem=mensagem_final,
+            )
+
+            limpar_compositor(
+                sock
+            )
+
+            print(
+                "\n❌ A MENSAGEM NÃO ESTÁ PRONTA PARA ENVIO."
+            )
+
+            print(
+                "Motivo:",
+                motivo,
+            )
+
+            return False
+
+        iniciou, motivo = iniciar_envio_publicacao(
+            fila_id=id_fila,
+            canal=CANAL,
+            destino=GRUPO_AUTORIZADO,
+            token_reserva=token_reserva,
+            mensagem=mensagem_final,
+            bloqueio=bloqueio,
+        )
+
+        if not iniciou:
+            cancelar_reserva_publicacao(
+                fila_id=id_fila,
+                canal=CANAL,
+                destino=GRUPO_AUTORIZADO,
+                token_reserva=token_reserva,
+                motivo="Falha antes de iniciar o envio externo do WhatsApp.",
+                mensagem=mensagem_final,
+            )
+
+            limpar_compositor(
+                sock
+            )
+
+            print(
+                "\n❌ NÃO FOI POSSÍVEL INICIAR O ENVIO."
             )
 
             return False
 
         try:
-            registrar_envio_confirmado(
+            enviado, motivo = enviar_mensagem_preparada(
+                sock,
+                mensagem_final,
+                fila_id=id_fila,
+                token_reserva=token_reserva,
+                bloqueio=bloqueio,
+                validar_antes=False,
+            )
+        except Exception:
+            enviado = False
+            motivo = "Falha técnica após o estado enviando ser persistido."
+
+        if not enviado:
+            marcou_incerta, _ = marcar_publicacao_incerta(
                 fila_id=id_fila,
                 canal=CANAL,
                 destino=GRUPO_AUTORIZADO,
+                token_reserva=token_reserva,
+                motivo=(
+                    "O Enter foi acionado ou o resultado não pôde ser "
+                    "confirmado no WhatsApp."
+                ),
                 mensagem=mensagem_final,
-                mensagem_id=None,
+                bloqueio=bloqueio,
             )
 
-        except sqlite3.IntegrityError:
             print(
-                "\n⚠️ O envio ocorreu, mas o registro "
-                "anti-duplicação já existia."
+                "\n❌ ENVIO INCONCLUSIVO"
             )
+
+            print(
+                "A publicação foi bloqueada para reenvio automático.",
+            )
+
+            if not marcou_incerta:
+                print(
+                    "A reconciliação manual deverá verificar o estado persistido."
+                )
 
             return False
 
-        registrar_auditoria(
+        confirmado, motivo = confirmar_publicacao(
             fila_id=id_fila,
             canal=CANAL,
             destino=GRUPO_AUTORIZADO,
-            acao="whatsapp_enviado",
-            motivo=(
-                "Envio confirmado pelo esvaziamento "
-                "da caixa após Enter."
-            ),
+            token_reserva=token_reserva,
             mensagem=mensagem_final,
+            mensagem_id=None,
+            bloqueio=bloqueio,
         )
+
+        if not confirmado:
+            marcar_publicacao_incerta(
+                fila_id=id_fila,
+                canal=CANAL,
+                destino=GRUPO_AUTORIZADO,
+                token_reserva=token_reserva,
+                motivo=(
+                    "WhatsApp aceitou a mensagem, mas a confirmação local "
+                    "não foi concluída."
+                ),
+                mensagem=mensagem_final,
+                bloqueio=bloqueio,
+            )
+
+            print(
+                "\n⚠️ ENVIO COM RESULTADO INCERTO."
+            )
+
+            print(
+                "Nenhum reenvio automático será realizado."
+            )
+
+            return False
 
         print(
             "\n✅ MENSAGEM ENVIADA."
@@ -2427,12 +2590,15 @@ def processar_whatsapp(
         )
 
         print(
-            "✅ Envio registrado contra duplicação."
+            "✅ Envio registrado contra duplicação e fila atualizada."
         )
 
         return True
 
     finally:
+        if bloqueio is not None:
+            bloqueio.liberar()
+
         if sock is not None:
             try:
                 sock.close()
@@ -2449,6 +2615,10 @@ def processar_whatsapp(
 # ============================================================
 
 def executar():
+    # Migração explícita do fluxo executável; importar este módulo não toca
+    # no banco nem no navegador.
+    garantir_tabelas_seguranca()
+
     print(
         "\nWHATSAPP - PUBLICADOR CONTROLADO\n"
     )

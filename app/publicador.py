@@ -1,5 +1,7 @@
 import sqlite3
 
+from caminhos import resolver_caminho_banco
+
 from seguranca_publicacao import (
     garantir_tabelas_seguranca,
     validar_status,
@@ -11,7 +13,7 @@ from seguranca_publicacao import (
 )
 
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 CANAL = "telegram"
 
 

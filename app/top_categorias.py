@@ -1,7 +1,9 @@
 import sqlite3
 from collections import defaultdict
 
-CAMINHO_BANCO = "data/promocoes.db"
+from caminhos import resolver_caminho_banco
+
+CAMINHO_BANCO = resolver_caminho_banco()
 
 
 def calcular_score(tipo, posicao_media, aparicoes):

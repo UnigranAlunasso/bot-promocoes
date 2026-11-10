@@ -8,6 +8,7 @@ import httpx
 
 from dotenv import load_dotenv
 from banco import salvar_oferta
+from caminhos import resolver_caminho_banco
 from fila_publicacao import (
     salvar_candidato_fila,
     buscar_campeao_dia_anterior,
@@ -29,7 +30,7 @@ ACCESS_TOKEN = os.getenv(
     "MERCADO_LIVRE_ACCESS_TOKEN"
 )
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 LIMITE_POR_CATEGORIA = 1
 LIMITE_OFERTAS = 10

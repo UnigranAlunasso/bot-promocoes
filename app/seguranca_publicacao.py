@@ -1,8 +1,9 @@
 import hashlib
 import os
 import re
+import secrets
 import sqlite3
-
+import sys
 from urllib.parse import (
     parse_qs,
     unquote,
@@ -11,11 +12,17 @@ from urllib.parse import (
 
 from dotenv import load_dotenv
 
+from caminhos import (
+    caminho_bloqueios_publicacao,
+    exigir_banco_existente,
+    resolver_caminho_banco,
+)
+
 
 load_dotenv()
 
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 
 # ============================================================
@@ -65,6 +72,13 @@ def chat_id_autorizado():
     ).strip()
 
 
+def grupo_whatsapp_autorizado():
+    return os.getenv(
+        "WHATSAPP_GRUPO_AUTORIZADO",
+        "",
+    ).strip()
+
+
 def max_publicacoes_hora():
     valor = os.getenv(
         "MAX_PUBLICACOES_HORA",
@@ -100,15 +114,470 @@ def dominios_permitidos():
 # BANCO DE SEGURANÇA
 # ============================================================
 
-def garantir_tabelas_seguranca():
-    conexao = sqlite3.connect(
+
+ESTADOS_CONTROLE_PUBLICACAO = {
+    "reservada",
+    "enviando",
+    "confirmada",
+    "incerta",
+    "cancelada_sem_envio",
+}
+
+
+def _abrir_conexao_publicacao():
+    caminho = exigir_banco_existente(
         CAMINHO_BANCO
     )
 
-    cursor = conexao.cursor()
+    conexao = sqlite3.connect(
+        caminho,
+        timeout=10,
+    )
 
-    # Guarda tentativas, bloqueios e eventos importantes
-    cursor.execute("""
+    conexao.execute(
+        "PRAGMA busy_timeout = 10000"
+    )
+
+    # A tabela nova declara sua relação com a fila. A ativação precisa ser
+    # feita em cada conexão SQLite para que a proteção tenha efeito.
+    conexao.execute(
+        "PRAGMA foreign_keys = ON"
+    )
+
+    return conexao
+
+
+def _tabela_existe(cursor, nome):
+    cursor.execute(
+        """
+        SELECT 1
+        FROM sqlite_master
+        WHERE type = 'table'
+          AND name = ?
+        LIMIT 1
+        """,
+        (nome,),
+    )
+
+    return cursor.fetchone() is not None
+
+
+def _controle_tem_indice_unico(cursor):
+    """Verifica a unicidade efetiva, inclusive em tabelas pré-existentes."""
+
+    esperado = ["fila_id", "canal", "destino"]
+    indices = cursor.execute(
+        "PRAGMA index_list(controle_publicacao)"
+    ).fetchall()
+    for indice in indices:
+        nome_indice = indice[1]
+        unico = indice[2]
+        if not unico or (len(indice) > 4 and indice[4]):
+            continue
+        nome_seguro = nome_indice.replace("'", "''")
+        colunas = [
+            coluna[2]
+            for coluna in cursor.execute(
+                f"PRAGMA index_xinfo('{nome_seguro}')"
+            )
+            if coluna[5] == 1
+        ]
+        if colunas == esperado:
+            return True
+    return False
+
+
+def _indice_fila_item_data_valido(cursor):
+    """Exige exatamente o índice UNIQUE(item_id, data_operacional).
+
+    A simples presença do nome do índice não é suficiente: um índice parcial,
+    não único ou com colunas extras não protege a deduplicação operacional.
+    """
+
+    for indice in cursor.execute(
+        "PRAGMA index_list(fila_publicacao)"
+    ).fetchall():
+        # seq, name, unique, origin, partial
+        if indice[1] != "ux_fila_item_data":
+            continue
+        if not indice[2] or (len(indice) > 4 and indice[4]):
+            return False
+        nome = indice[1].replace("'", "''")
+        colunas = [
+            linha[2]
+            for linha in cursor.execute(
+                f"PRAGMA index_xinfo('{nome}')"
+            )
+            if linha[5] == 1
+        ]
+        return colunas == ["item_id", "data_operacional"]
+    return False
+
+
+def _controle_tem_esquema_esperado(cursor):
+    """Valida as colunas e CHECKs do controle existente sem alterá-lo."""
+
+    colunas = {
+        linha[1]
+        for linha in cursor.execute(
+            "PRAGMA table_info(controle_publicacao)"
+        )
+    }
+    obrigatorias = {
+        "fila_id", "canal", "destino", "estado", "token_hash",
+        "hash_mensagem", "confirmacao_hash", "confirmado_humanamente_em",
+    }
+    if not obrigatorias.issubset(colunas):
+        return False
+
+    definicao = cursor.execute("""
+        SELECT sql
+        FROM sqlite_master
+        WHERE type = 'table'
+          AND name = 'controle_publicacao'
+    """).fetchone()
+    if not definicao or not definicao[0]:
+        return False
+
+    sql = re.sub(r"\s+", " ", definicao[0]).lower()
+    estados = (
+        "'reservada'", "'enviando'", "'confirmada'", "'incerta'",
+        "'cancelada_sem_envio'",
+    )
+    return (
+        "check" in sql
+        and all(estado in sql for estado in estados)
+        and "token_hash is not null" in sql
+        and "token_hash is null" in sql
+        and "confirmacao_hash is not null" in sql
+        and _controle_tem_indice_unico(cursor)
+    )
+
+
+def _historico_tem_indice_unico(cursor):
+    esperado = ["fila_id", "canal", "destino"]
+    indices = cursor.execute(
+        "PRAGMA index_list(publicacoes_enviadas)"
+    ).fetchall()
+    for indice in indices:
+        nome_indice = indice[1]
+        unico = indice[2]
+        if not unico or (len(indice) > 4 and indice[4]):
+            continue
+        nome_seguro = nome_indice.replace("'", "''")
+        colunas = [
+            coluna[2]
+            for coluna in cursor.execute(
+                f"PRAGMA index_xinfo('{nome_seguro}')"
+            )
+            if coluna[5] == 1
+        ]
+        if colunas == esperado:
+            return True
+    return False
+
+
+class BloqueioPublicacaoOcupado(RuntimeError):
+    pass
+
+
+class BloqueioPublicacao:
+    """Lock de arquivo exclusivo, liberado pelo SO se o processo morrer."""
+
+    def __init__(
+        self,
+        fila_id,
+        canal,
+        destino,
+        caminho_banco=None,
+    ):
+        self.fila_id = fila_id
+        self.canal = str(canal)
+        self.destino = str(destino)
+        identidade = "|".join(
+            (
+                str(
+                    resolver_caminho_banco(
+                        caminho_banco
+                        or CAMINHO_BANCO
+                    )
+                ),
+                str(fila_id),
+                str(canal),
+                str(destino),
+            )
+        )
+
+        self.caminho = (
+            caminho_bloqueios_publicacao(
+                caminho_banco
+                or CAMINHO_BANCO
+            )
+            / (
+                hashlib.sha256(
+                    identidade.encode("utf-8")
+                ).hexdigest()
+                + ".lock"
+            )
+        )
+        self.arquivo = None
+        self.ativo = False
+
+    def adquirir(self):
+        self.caminho.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+        self.arquivo = open(
+            self.caminho,
+            "a+b",
+        )
+
+        try:
+            self.arquivo.seek(0)
+
+            if os.name == "nt":
+                import msvcrt
+
+                if self.caminho.stat().st_size == 0:
+                    self.arquivo.write(b"0")
+                    self.arquivo.flush()
+                    self.arquivo.seek(0)
+
+                msvcrt.locking(
+                    self.arquivo.fileno(),
+                    msvcrt.LK_NBLCK,
+                    1,
+                )
+
+            else:
+                import fcntl
+
+                fcntl.flock(
+                    self.arquivo.fileno(),
+                    fcntl.LOCK_EX | fcntl.LOCK_NB,
+                )
+
+        except OSError as erro:
+            self.arquivo.close()
+            self.arquivo = None
+            raise BloqueioPublicacaoOcupado(
+                "Outra operação ainda possui esta publicação."
+            ) from erro
+
+        self.ativo = True
+        return self
+
+    def liberar(self):
+        if not self.arquivo:
+            return
+
+        try:
+            self.arquivo.seek(0)
+
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(
+                    self.arquivo.fileno(),
+                    msvcrt.LK_UNLCK,
+                    1,
+                )
+
+            else:
+                import fcntl
+
+                fcntl.flock(
+                    self.arquivo.fileno(),
+                    fcntl.LOCK_UN,
+                )
+
+        finally:
+            self.arquivo.close()
+            self.arquivo = None
+            self.ativo = False
+
+    def __enter__(self):
+        return self if self.ativo else self.adquirir()
+
+    def __exit__(self, tipo, valor, traceback):
+        self.liberar()
+
+
+def adquirir_bloqueio_publicacao(
+    fila_id,
+    canal,
+    destino,
+):
+    return BloqueioPublicacao(
+        fila_id=fila_id,
+        canal=canal,
+        destino=destino,
+        caminho_banco=CAMINHO_BANCO,
+    ).adquirir()
+
+
+def _validar_bloqueio_ativo(
+    bloqueio,
+    fila_id,
+    canal,
+    destino,
+):
+    return isinstance(
+        bloqueio,
+        BloqueioPublicacao,
+    ) and (
+        bloqueio.ativo
+        and bloqueio.fila_id == fila_id
+        and bloqueio.canal == str(canal)
+        and bloqueio.destino == str(destino)
+    )
+
+
+def aplicar_migracao_publicacao():
+    """
+    Aplica a migração já pré-verificada da camada de publicação.
+
+    Esta função é operacional: não é chamada por validações, importações ou
+    publicadores. O comando migrar_publicacao.py é seu único ponto de uso.
+    """
+
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        if not _tabela_existe(
+            cursor,
+            "fila_publicacao",
+        ):
+            raise RuntimeError(
+                "Migração interrompida: fila_publicacao não existe."
+            )
+
+        duplicidades_fila = cursor.execute("""
+            SELECT COUNT(*)
+            FROM (
+                SELECT item_id, data_operacional
+                FROM fila_publicacao
+                GROUP BY item_id, data_operacional
+                HAVING COUNT(*) > 1
+            )
+        """).fetchone()[0]
+
+        nulos_fila = cursor.execute("""
+            SELECT COUNT(*)
+            FROM fila_publicacao
+            WHERE item_id IS NULL
+               OR TRIM(item_id) = ''
+               OR data_operacional IS NULL
+               OR TRIM(data_operacional) = ''
+        """).fetchone()[0]
+
+        if duplicidades_fila or nulos_fila:
+            raise RuntimeError(
+                "Migração interrompida: a fila contém duplicidades ou "
+                "campos item_id/data_operacional nulos."
+            )
+
+        if _tabela_existe(cursor, "fila_publicacao") and not _indice_fila_item_data_valido(cursor):
+            indice_existente = cursor.execute("""
+                SELECT 1
+                FROM sqlite_master
+                WHERE type = 'index'
+                  AND name = 'ux_fila_item_data'
+            """).fetchone()
+            if indice_existente:
+                raise RuntimeError(
+                    "Migração interrompida: ux_fila_item_data existe, mas "
+                    "não é exatamente UNIQUE(item_id, data_operacional) "
+                    "não parcial; revise-o manualmente."
+                )
+
+        if _tabela_existe(cursor, "controle_publicacao"):
+            if not _controle_tem_esquema_esperado(cursor):
+                raise RuntimeError(
+                    "Migração interrompida: controle_publicacao possui "
+                    "colunas, UNIQUE ou CHECKs incompatíveis; revise-o "
+                    "manualmente sem apagar dados históricos."
+                )
+
+            inconsistentes_controle = cursor.execute("""
+                SELECT COUNT(*)
+                FROM controle_publicacao
+                WHERE estado NOT IN (
+                    'reservada', 'enviando', 'confirmada', 'incerta',
+                    'cancelada_sem_envio'
+                )
+                   OR hash_mensagem IS NULL
+                   OR TRIM(hash_mensagem) = ''
+                   OR fila_id IS NULL
+                   OR canal IS NULL OR TRIM(canal) = ''
+                   OR destino IS NULL OR TRIM(destino) = ''
+                   OR (estado IN ('reservada', 'enviando')
+                       AND (token_hash IS NULL OR TRIM(token_hash) = ''
+                            OR confirmacao_hash IS NULL
+                            OR TRIM(confirmacao_hash) = ''))
+                   OR (estado IN ('confirmada', 'incerta', 'cancelada_sem_envio')
+                       AND token_hash IS NOT NULL)
+            """).fetchone()[0]
+            if inconsistentes_controle:
+                raise RuntimeError(
+                    "Migração interrompida: controle_publicacao contém "
+                    "estados ou tokens inconsistentes."
+                )
+
+        if _tabela_existe(cursor, "publicacoes_enviadas"):
+            colunas_historico = {
+                linha[1]
+                for linha in cursor.execute(
+                    "PRAGMA table_info(publicacoes_enviadas)"
+                )
+            }
+            obrigatorias_historico = {
+                "fila_id", "canal", "destino", "hash_mensagem",
+            }
+            if not obrigatorias_historico.issubset(colunas_historico):
+                raise RuntimeError(
+                    "Migração interrompida: publicacoes_enviadas possui "
+                    "estrutura incompatível; revise-a manualmente."
+                )
+            if not _historico_tem_indice_unico(cursor):
+                raise RuntimeError(
+                    "Migração interrompida: publicacoes_enviadas não possui "
+                    "UNIQUE(fila_id, canal, destino)."
+                )
+            duplicidades_historico = cursor.execute("""
+                SELECT COUNT(*)
+                FROM (
+                    SELECT fila_id, canal, destino
+                    FROM publicacoes_enviadas
+                    GROUP BY fila_id, canal, destino
+                    HAVING COUNT(*) > 1
+                )
+            """).fetchone()[0]
+            if duplicidades_historico:
+                raise RuntimeError(
+                    "Migração interrompida: publicacoes_enviadas contém "
+                    "duplicidades históricas."
+                )
+            historicos_invalidos = cursor.execute("""
+                SELECT COUNT(*)
+                FROM publicacoes_enviadas
+                WHERE fila_id IS NULL
+                   OR canal IS NULL OR TRIM(canal) = ''
+                   OR destino IS NULL OR TRIM(destino) = ''
+                   OR hash_mensagem IS NULL OR TRIM(hash_mensagem) = ''
+            """).fetchone()[0]
+            if historicos_invalidos:
+                raise RuntimeError(
+                    "Migração interrompida: publicacoes_enviadas contém "
+                    "registros históricos incompletos."
+                )
+
+        # Guarda tentativas, bloqueios e eventos importantes.
+        cursor.execute("""
         CREATE TABLE IF NOT EXISTS auditoria_publicacao (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             fila_id INTEGER,
@@ -119,10 +588,10 @@ def garantir_tabelas_seguranca():
             hash_mensagem TEXT,
             criado_em DATETIME DEFAULT CURRENT_TIMESTAMP
         )
-    """)
+        """)
 
-    # Guarda somente envios realmente confirmados
-    cursor.execute("""
+        # Guarda somente envios realmente confirmados.
+        cursor.execute("""
         CREATE TABLE IF NOT EXISTS publicacoes_enviadas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             fila_id INTEGER NOT NULL,
@@ -138,10 +607,602 @@ def garantir_tabelas_seguranca():
                 destino
             )
         )
-    """)
+        """)
 
-    conexao.commit()
-    conexao.close()
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS auditoria_teste_tecnico (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            canal TEXT NOT NULL,
+            destino TEXT NOT NULL,
+            acao TEXT NOT NULL,
+            hash_mensagem TEXT NOT NULL,
+            criado_em DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+        # Métricas são secundárias ao envio confirmado, mas sua estrutura é
+        # preparada nesta migração explícita para que o publicador não faça
+        # DDL depois de uma publicação externa bem-sucedida.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS desempenho_publicacao (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fila_id INTEGER NOT NULL,
+            canal TEXT NOT NULL,
+            categoria TEXT,
+            produto TEXT,
+            preco REAL,
+            opportunity_score REAL,
+            titulo TEXT,
+            origem_titulo TEXT,
+            mensagem_id TEXT,
+            publicado_em DATETIME,
+            visualizacoes INTEGER DEFAULT 0,
+            cliques INTEGER DEFAULT 0,
+            vendas INTEGER DEFAULT 0,
+            comissao REAL DEFAULT 0,
+            atualizado_em DATETIME DEFAULT CURRENT_TIMESTAMP,
+            quantidade_palavras INTEGER DEFAULT 0,
+            quantidade_emojis INTEGER DEFAULT 0,
+            maiusculas INTEGER DEFAULT 0,
+            tem_exclamacao INTEGER DEFAULT 0,
+            tem_pergunta INTEGER DEFAULT 0,
+            relacionamento INTEGER DEFAULT 0,
+            problema_solucao INTEGER DEFAULT 0,
+            curiosidade INTEGER DEFAULT 0,
+            UNIQUE (fila_id, canal)
+        )
+        """)
+
+        colunas_desempenho = {
+            linha[1]
+            for linha in cursor.execute(
+                "PRAGMA table_info(desempenho_publicacao)"
+            )
+        }
+        colunas_metricas = {
+            "quantidade_palavras": "INTEGER DEFAULT 0",
+            "quantidade_emojis": "INTEGER DEFAULT 0",
+            "maiusculas": "INTEGER DEFAULT 0",
+            "tem_exclamacao": "INTEGER DEFAULT 0",
+            "tem_pergunta": "INTEGER DEFAULT 0",
+            "relacionamento": "INTEGER DEFAULT 0",
+            "problema_solucao": "INTEGER DEFAULT 0",
+            "curiosidade": "INTEGER DEFAULT 0",
+        }
+        for nome_coluna, tipo_coluna in colunas_metricas.items():
+            if nome_coluna not in colunas_desempenho:
+                cursor.execute(
+                    f"ALTER TABLE desempenho_publicacao "
+                    f"ADD COLUMN {nome_coluna} {tipo_coluna}"
+                )
+
+        # Controle por canal e destino. O token nunca é persistido em texto:
+        # apenas seu hash é salvo e ele é invalidado em cancelamentos,
+        # confirmações e resultados incertos.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS controle_publicacao (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fila_id INTEGER NOT NULL,
+            canal TEXT NOT NULL,
+            destino TEXT NOT NULL,
+            estado TEXT NOT NULL
+                CHECK (estado IN (
+                    'reservada',
+                    'enviando',
+                    'confirmada',
+                    'incerta',
+                    'cancelada_sem_envio'
+                )),
+            token_hash TEXT,
+            hash_mensagem TEXT NOT NULL,
+            confirmacao_hash TEXT,
+            confirmado_humanamente_em DATETIME,
+            tentativas INTEGER NOT NULL DEFAULT 1,
+            reservado_em DATETIME,
+            envio_iniciado_em DATETIME,
+            confirmado_em DATETIME,
+            atualizado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            mensagem_id TEXT,
+            motivo_ultimo_estado TEXT,
+        CHECK (
+            (
+                estado IN ('reservada', 'enviando')
+                AND token_hash IS NOT NULL
+                AND confirmacao_hash IS NOT NULL
+            )
+            OR (
+                estado IN ('confirmada', 'incerta', 'cancelada_sem_envio')
+                AND token_hash IS NULL
+            )
+        ),
+            FOREIGN KEY (fila_id) REFERENCES fila_publicacao(id),
+            UNIQUE (fila_id, canal, destino)
+        )
+        """)
+
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+                ux_fila_item_data
+            ON fila_publicacao (
+                item_id,
+                data_operacional
+            )
+        """)
+
+        if not _indice_fila_item_data_valido(cursor):
+            raise RuntimeError(
+                "Migração interrompida: não foi possível garantir "
+                "UNIQUE(item_id, data_operacional) não parcial na fila."
+            )
+
+        if not _controle_tem_esquema_esperado(cursor):
+            raise RuntimeError(
+                "Migração interrompida: controle_publicacao não atende "
+                "às restrições de estados, token e confirmação humana."
+            )
+
+        cursor.execute("""
+            CREATE TRIGGER IF NOT EXISTS
+                trg_fila_item_data_obrigatorios_insert
+            BEFORE INSERT ON fila_publicacao
+            WHEN NEW.item_id IS NULL
+              OR TRIM(NEW.item_id) = ''
+              OR NEW.data_operacional IS NULL
+              OR TRIM(NEW.data_operacional) = ''
+            BEGIN
+                SELECT RAISE(ABORT, 'item_id e data_operacional são obrigatórios');
+            END
+        """)
+
+        cursor.execute("""
+            CREATE TRIGGER IF NOT EXISTS
+                trg_fila_item_data_obrigatorios_update
+            BEFORE UPDATE OF item_id, data_operacional ON fila_publicacao
+            WHEN NEW.item_id IS NULL
+              OR TRIM(NEW.item_id) = ''
+              OR NEW.data_operacional IS NULL
+              OR TRIM(NEW.data_operacional) = ''
+            BEGIN
+                SELECT RAISE(ABORT, 'item_id e data_operacional são obrigatórios');
+            END
+        """)
+
+        cursor.execute("""
+            CREATE TRIGGER IF NOT EXISTS
+                trg_controle_token_obrigatorio_insert
+            BEFORE INSERT ON controle_publicacao
+            WHEN NEW.estado IN ('reservada', 'enviando')
+             AND (
+                 NEW.token_hash IS NULL
+                 OR NEW.confirmacao_hash IS NULL
+                 OR TRIM(NEW.confirmacao_hash) = ''
+             )
+            BEGIN
+                SELECT RAISE(ABORT, 'token e confirmação são obrigatórios para reserva ativa');
+            END
+        """)
+
+        cursor.execute("""
+            CREATE TRIGGER IF NOT EXISTS
+            trg_controle_token_obrigatorio_update
+        BEFORE UPDATE OF estado, token_hash, confirmacao_hash ON controle_publicacao
+            WHEN NEW.estado IN ('reservada', 'enviando')
+             AND (
+                 NEW.token_hash IS NULL
+                 OR NEW.confirmacao_hash IS NULL
+                 OR TRIM(NEW.confirmacao_hash) = ''
+             )
+            BEGIN
+                SELECT RAISE(ABORT, 'token e confirmação são obrigatórios para reserva ativa');
+            END
+        """)
+
+        cursor.execute("""
+        CREATE INDEX IF NOT EXISTS
+            idx_controle_publicacao_limite
+        ON controle_publicacao (
+            canal,
+            destino,
+            reservado_em,
+            estado
+        )
+        """)
+
+        tem_fila = _tabela_existe(
+            cursor,
+            "fila_publicacao",
+        )
+
+        if not tem_fila:
+            historicos_sem_fila = cursor.execute("""
+                SELECT COUNT(*)
+                FROM publicacoes_enviadas
+            """).fetchone()[0]
+
+            if historicos_sem_fila:
+                raise RuntimeError(
+                    "Migração da segurança interrompida: existem "
+                    "publicações históricas sem a tabela da fila."
+                )
+
+        if tem_fila:
+            orfas = cursor.execute("""
+                SELECT COUNT(*)
+                FROM publicacoes_enviadas AS enviada
+                LEFT JOIN fila_publicacao AS fila
+                    ON fila.id = enviada.fila_id
+                WHERE fila.id IS NULL
+            """).fetchone()[0]
+
+            if orfas:
+                raise RuntimeError(
+                    "Migração da segurança interrompida: existem "
+                    f"{orfas} publicação(ões) histórica(s) sem fila."
+                )
+
+            conflitos = cursor.execute("""
+                SELECT COUNT(*)
+                FROM publicacoes_enviadas AS enviada
+                JOIN controle_publicacao AS controle
+                    ON controle.fila_id = enviada.fila_id
+                   AND controle.canal = enviada.canal
+                   AND controle.destino = enviada.destino
+                WHERE controle.estado <> 'confirmada'
+                   OR controle.hash_mensagem <> enviada.hash_mensagem
+            """).fetchone()[0]
+
+            if conflitos:
+                raise RuntimeError(
+                    "Migração da segurança interrompida: existem "
+                    f"{conflitos} conflito(s) entre envios confirmados "
+                    "e o controle de publicação."
+                )
+
+            # O histórico confirmado é preservado como confirmado. Não muda
+            # o status editorial da fila, pois ele pode refletir versões
+            # antigas do fluxo de WhatsApp.
+            cursor.execute("""
+                INSERT INTO controle_publicacao (
+                    fila_id,
+                    canal,
+                    destino,
+                    estado,
+                    token_hash,
+                    hash_mensagem,
+                    tentativas,
+                    reservado_em,
+                    envio_iniciado_em,
+                    confirmado_em,
+                    atualizado_em,
+                    mensagem_id,
+                    motivo_ultimo_estado
+                )
+                SELECT
+                    fila_id,
+                    canal,
+                    destino,
+                    'confirmada',
+                    NULL,
+                    hash_mensagem,
+                    1,
+                    enviado_em,
+                    enviado_em,
+                    enviado_em,
+                    enviado_em,
+                    mensagem_id,
+                    'Migrada de publicacoes_enviadas.'
+                FROM publicacoes_enviadas
+                WHERE 1
+                ON CONFLICT(fila_id, canal, destino) DO NOTHING
+            """)
+
+        conexao.commit()
+
+    except Exception:
+        conexao.rollback()
+        raise
+
+    finally:
+        conexao.close()
+
+
+def pre_verificar_migracao_publicacao(
+    caminho_banco=None,
+):
+    """Diagnóstico somente leitura para a migração operacional."""
+
+    caminho = exigir_banco_existente(
+        caminho_banco
+        or CAMINHO_BANCO
+    )
+    conexao = sqlite3.connect(
+        caminho.as_uri() + "?mode=ro",
+        uri=True,
+    )
+
+    try:
+        cursor = conexao.cursor()
+        diagnostico = {
+            "integridade": cursor.execute(
+                "PRAGMA integrity_check"
+            ).fetchone()[0],
+            "erros": [],
+            "duplicidades_fila": 0,
+            "nulos_fila": 0,
+            "referencias_orfas": 0,
+            "duplicidades_controle": 0,
+            "controles_inconsistentes": 0,
+            "historicos_inconsistentes": 0,
+            "duplicidades_historico": 0,
+            "indice_fila_invalido": False,
+            "esquema_controle_incompativel": False,
+        }
+
+        if not _tabela_existe(
+            cursor,
+            "fila_publicacao",
+        ):
+            diagnostico["erros"].append(
+                "Tabela fila_publicacao ausente."
+            )
+            return diagnostico
+
+        if not _indice_fila_item_data_valido(cursor):
+            diagnostico["indice_fila_invalido"] = True
+            diagnostico["erros"].append(
+                "ux_fila_item_data ausente ou diferente de "
+                "UNIQUE(item_id, data_operacional) não parcial."
+            )
+
+        diagnostico["duplicidades_fila"] = cursor.execute("""
+            SELECT COUNT(*)
+            FROM (
+                SELECT item_id, data_operacional
+                FROM fila_publicacao
+                GROUP BY item_id, data_operacional
+                HAVING COUNT(*) > 1
+            )
+        """).fetchone()[0]
+
+        diagnostico["nulos_fila"] = cursor.execute("""
+            SELECT COUNT(*)
+            FROM fila_publicacao
+            WHERE item_id IS NULL
+               OR TRIM(item_id) = ''
+               OR data_operacional IS NULL
+               OR TRIM(data_operacional) = ''
+        """).fetchone()[0]
+
+        if _tabela_existe(
+            cursor,
+            "publicacoes_enviadas",
+        ):
+            colunas_historico = {
+                linha[1]
+                for linha in cursor.execute(
+                    "PRAGMA table_info(publicacoes_enviadas)"
+                )
+            }
+            obrigatorias_historico = {
+                "fila_id", "canal", "destino", "hash_mensagem",
+            }
+            if not obrigatorias_historico.issubset(colunas_historico):
+                diagnostico["erros"].append(
+                    "publicacoes_enviadas possui estrutura incompatível."
+                )
+            else:
+                if not _historico_tem_indice_unico(cursor):
+                    diagnostico["erros"].append(
+                        "publicacoes_enviadas não possui UNIQUE(fila_id, canal, destino)."
+                    )
+                diagnostico["referencias_orfas"] = cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM publicacoes_enviadas AS enviada
+                    LEFT JOIN fila_publicacao AS fila
+                        ON fila.id = enviada.fila_id
+                    WHERE fila.id IS NULL
+                """).fetchone()[0]
+                diagnostico["duplicidades_historico"] = cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM (
+                        SELECT fila_id, canal, destino
+                        FROM publicacoes_enviadas
+                        GROUP BY fila_id, canal, destino
+                        HAVING COUNT(*) > 1
+                    )
+                """).fetchone()[0]
+                diagnostico["historicos_inconsistentes"] = cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM publicacoes_enviadas
+                    WHERE fila_id IS NULL
+                       OR canal IS NULL OR TRIM(canal) = ''
+                       OR destino IS NULL OR TRIM(destino) = ''
+                       OR hash_mensagem IS NULL OR TRIM(hash_mensagem) = ''
+                """).fetchone()[0]
+
+        if _tabela_existe(cursor, "controle_publicacao"):
+            if not _controle_tem_esquema_esperado(cursor):
+                diagnostico["esquema_controle_incompativel"] = True
+                diagnostico["erros"].append(
+                    "controle_publicacao possui colunas, UNIQUE ou CHECKs "
+                    "incompatíveis."
+                )
+            else:
+                diagnostico["duplicidades_controle"] = cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM (
+                        SELECT fila_id, canal, destino
+                        FROM controle_publicacao
+                        GROUP BY fila_id, canal, destino
+                        HAVING COUNT(*) > 1
+                    )
+                """).fetchone()[0]
+                diagnostico["controles_inconsistentes"] = cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM controle_publicacao
+                    WHERE estado NOT IN (
+                        'reservada', 'enviando', 'confirmada', 'incerta',
+                        'cancelada_sem_envio'
+                    )
+                       OR hash_mensagem IS NULL
+                       OR TRIM(hash_mensagem) = ''
+                       OR fila_id IS NULL
+                       OR canal IS NULL OR TRIM(canal) = ''
+                       OR destino IS NULL OR TRIM(destino) = ''
+                       OR (estado IN ('reservada', 'enviando')
+                           AND (token_hash IS NULL OR TRIM(token_hash) = ''
+                                OR confirmacao_hash IS NULL
+                                OR TRIM(confirmacao_hash) = ''))
+                       OR (estado IN ('confirmada', 'incerta', 'cancelada_sem_envio')
+                           AND token_hash IS NOT NULL)
+                """).fetchone()[0]
+
+        if diagnostico["integridade"] != "ok":
+            diagnostico["erros"].append(
+                "integrity_check do SQLite falhou."
+            )
+
+        if diagnostico["duplicidades_fila"]:
+            diagnostico["erros"].append(
+                "Há duplicidades de item_id/data_operacional."
+            )
+
+        if diagnostico["nulos_fila"]:
+            diagnostico["erros"].append(
+                "Há item_id/data_operacional nulos ou vazios."
+            )
+
+        if diagnostico["referencias_orfas"]:
+            diagnostico["erros"].append(
+                "Há publicações históricas sem fila correspondente."
+            )
+
+        if diagnostico["duplicidades_controle"]:
+            diagnostico["erros"].append(
+                "Há duplicidades em controle_publicacao."
+            )
+
+        if diagnostico["controles_inconsistentes"]:
+            diagnostico["erros"].append(
+                "Há estados ou tokens inconsistentes em controle_publicacao."
+            )
+
+        if diagnostico["historicos_inconsistentes"]:
+            diagnostico["erros"].append(
+                "Há registros históricos incompletos em publicacoes_enviadas."
+            )
+
+        if diagnostico["duplicidades_historico"]:
+            diagnostico["erros"].append(
+                "Há duplicidades históricas em publicacoes_enviadas."
+            )
+
+        return diagnostico
+
+    finally:
+        conexao.close()
+
+
+def garantir_tabelas_seguranca():
+    """Exige estrutura já migrada; nunca executa DDL ou migração."""
+
+    caminho = exigir_banco_existente(
+        CAMINHO_BANCO
+    )
+    conexao = sqlite3.connect(
+        caminho.as_uri() + "?mode=ro",
+        uri=True,
+    )
+
+    try:
+        cursor = conexao.cursor()
+        obrigatorias = {
+            "fila_publicacao",
+            "auditoria_publicacao",
+            "auditoria_teste_tecnico",
+            "publicacoes_enviadas",
+            "controle_publicacao",
+            "desempenho_publicacao",
+        }
+        existentes = {
+            linha[0]
+            for linha in cursor.execute("""
+                SELECT name
+                FROM sqlite_master
+                WHERE type = 'table'
+            """)
+        }
+        faltando = sorted(
+            obrigatorias - existentes
+        )
+
+        if faltando:
+            raise RuntimeError(
+                "Estrutura de publicação não migrada. Execute "
+                "migrar_publicacao.py --aplicar. Tabelas ausentes: "
+                + ", ".join(faltando)
+            )
+
+        if not _indice_fila_item_data_valido(cursor):
+            raise RuntimeError(
+                "Estrutura de publicação não migrada: ux_fila_item_data "
+                "precisa ser UNIQUE(item_id, data_operacional) não parcial. "
+                "Execute migrar_publicacao.py --aplicar."
+            )
+
+        if not _controle_tem_esquema_esperado(cursor):
+            raise RuntimeError(
+                "Estrutura de publicação não migrada: controle_publicacao "
+                "não possui o UNIQUE e CHECKs esperados. Execute "
+                "migrar_publicacao.py --aplicar."
+            )
+
+        if not _historico_tem_indice_unico(cursor):
+            raise RuntimeError(
+                "Estrutura de publicação não migrada: UNIQUE(fila_id, canal, "
+                "destino) ausente em publicacoes_enviadas. Execute "
+                "migrar_publicacao.py --aplicar."
+            )
+
+    finally:
+        conexao.close()
+
+
+def registrar_teste_tecnico(
+    canal,
+    destino,
+    acao,
+    mensagem,
+):
+    """Audita teste técnico fora da fila de promoções."""
+
+    garantir_tabelas_seguranca()
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("""
+            INSERT INTO auditoria_teste_tecnico (
+                canal,
+                destino,
+                acao,
+                hash_mensagem
+            )
+            VALUES (?, ?, ?, ?)
+        """, (
+            canal,
+            str(destino),
+            acao,
+            gerar_hash_mensagem(mensagem),
+        ))
+        conexao.commit()
+
+    except Exception:
+        conexao.rollback()
+        raise
+
+    finally:
+        conexao.close()
 
 
 # ============================================================
@@ -157,30 +1218,107 @@ def gerar_hash_mensagem(mensagem):
     ).hexdigest()
 
 
-# ============================================================
-# LOG DE AUDITORIA
-# ============================================================
+def _gerar_token_reserva():
+    return secrets.token_urlsafe(32)
 
-def registrar_auditoria(
+
+def _hash_token_reserva(token_reserva):
+    if not isinstance(token_reserva, str) or not token_reserva:
+        return None
+
+    return hashlib.sha256(
+        token_reserva.encode("utf-8")
+    ).hexdigest()
+
+
+def _terminal_interativo():
+    """Só permite confirmar em terminal que possa receber resposta humana."""
+
+    entrada = getattr(sys, "stdin", None)
+    return bool(entrada and entrada.isatty())
+
+
+def _hash_confirmacao_humana(fila_id, canal, destino, hash_mensagem):
+    """Vincula a confirmação à publicação, sem persistir frase ou operador."""
+
+    contexto = "|".join((
+        "confirmacao-humana-v1",
+        str(fila_id),
+        str(canal),
+        str(destino),
+        str(hash_mensagem),
+    ))
+    return hashlib.sha256(contexto.encode("utf-8")).hexdigest()
+
+
+def _solicitar_confirmacao_humana(
+    fila_id,
+    produto,
+    canal,
+    destino,
+    mensagem,
+):
+    """Mostra o envio exato e recebe a única confirmação permitida.
+
+    O valor digitado nunca é persistido. O retorno é somente um hash do
+    contexto da publicação, que impede reaproveitar uma confirmação de outra
+    mensagem, destino ou item.
+    """
+
+    if not _terminal_interativo():
+        return None, "Confirmação humana exige terminal interativo."
+
+    print("\n================================")
+    print("CONFIRMAÇÃO HUMANA OBRIGATÓRIA")
+    print("================================")
+    print("ID:", fila_id)
+    print("Produto:", produto)
+    print("Canal:", canal)
+    print("Destino:", destino)
+    print("\nMENSAGEM EXATA:\n")
+    print(mensagem)
+
+    try:
+        resposta = input("\nDigite PUBLICAR para confirmar este envio: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None, "Confirmação humana cancelada ou indisponível."
+
+    if resposta != "PUBLICAR":
+        return None, "Confirmação humana não realizada."
+
+    return (
+        _hash_confirmacao_humana(
+            fila_id,
+            canal,
+            destino,
+            gerar_hash_mensagem(mensagem),
+        ),
+        "Confirmação humana recebida.",
+    )
+
+
+def _carregar_contexto_confirmacao(fila_id):
+    conexao = _abrir_conexao_publicacao()
+    try:
+        return conexao.execute("""
+            SELECT produto, status, affiliate_url, mensagem_final
+            FROM fila_publicacao
+            WHERE id = ?
+            LIMIT 1
+        """, (fila_id,)).fetchone()
+    finally:
+        conexao.close()
+
+
+def _registrar_auditoria_cursor(
+    cursor,
     fila_id,
     canal,
     destino,
     acao,
     motivo=None,
-    mensagem=None
+    mensagem=None,
 ):
-    garantir_tabelas_seguranca()
-
-    hash_mensagem = gerar_hash_mensagem(
-        mensagem
-    )
-
-    conexao = sqlite3.connect(
-        CAMINHO_BANCO
-    )
-
-    cursor = conexao.cursor()
-
     cursor.execute("""
         INSERT INTO auditoria_publicacao (
             fila_id,
@@ -197,11 +1335,45 @@ def registrar_auditoria(
         str(destino) if destino else None,
         acao,
         motivo,
-        hash_mensagem
+        gerar_hash_mensagem(mensagem),
     ))
 
-    conexao.commit()
-    conexao.close()
+
+# ============================================================
+# LOG DE AUDITORIA
+# ============================================================
+
+def registrar_auditoria(
+    fila_id,
+    canal,
+    destino,
+    acao,
+    motivo=None,
+    mensagem=None
+):
+    garantir_tabelas_seguranca()
+
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        _registrar_auditoria_cursor(
+            cursor,
+            fila_id=fila_id,
+            canal=canal,
+            destino=destino,
+            acao=acao,
+            motivo=motivo,
+            mensagem=mensagem,
+        )
+        conexao.commit()
+
+    except Exception:
+        conexao.rollback()
+        raise
+
+    finally:
+        conexao.close()
 
 
 # ============================================================
@@ -381,7 +1553,7 @@ def validar_prova_afiliado_fila(
 
     try:
         conexao = sqlite3.connect(
-            CAMINHO_BANCO
+            exigir_banco_existente(CAMINHO_BANCO)
         )
 
         cursor = conexao.cursor()
@@ -800,9 +1972,73 @@ def validar_destino(destino):
     )
 
 
+def validar_destino_publicacao(
+    canal,
+    destino,
+):
+    canal_normalizado = str(canal).strip().lower()
+
+    if canal_normalizado == "telegram":
+        return validar_destino(destino)
+
+    if canal_normalizado == "whatsapp":
+        autorizado = grupo_whatsapp_autorizado()
+
+        if not autorizado:
+            return (
+                False,
+                "WHATSAPP_GRUPO_AUTORIZADO ainda não foi configurado.",
+            )
+
+        if str(destino).strip() != autorizado:
+            return (
+                False,
+                "Destino do WhatsApp não autorizado.",
+            )
+
+        return True, "OK"
+
+    return (
+        False,
+        "Canal de publicação não autorizado.",
+    )
+
+
 # ============================================================
 # ANTI-DUPLICAÇÃO
 # ============================================================
+
+
+def estado_controle_publicacao(
+    fila_id,
+    canal,
+    destino,
+):
+    garantir_tabelas_seguranca()
+
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("""
+            SELECT estado
+            FROM controle_publicacao
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+            LIMIT 1
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+        ))
+
+        linha = cursor.fetchone()
+        return linha[0] if linha else None
+
+    finally:
+        conexao.close()
+
 
 def ja_foi_publicado(
     fila_id,
@@ -811,30 +2047,54 @@ def ja_foi_publicado(
 ):
     garantir_tabelas_seguranca()
 
-    conexao = sqlite3.connect(
-        CAMINHO_BANCO
-    )
+    conexao = _abrir_conexao_publicacao()
 
-    cursor = conexao.cursor()
+    try:
+        cursor = conexao.cursor()
 
-    cursor.execute("""
-        SELECT id
-        FROM publicacoes_enviadas
-        WHERE fila_id = ?
-          AND canal = ?
-          AND destino = ?
-        LIMIT 1
-    """, (
-        fila_id,
-        canal,
-        str(destino)
-    ))
+        cursor.execute("""
+            SELECT 1
+            FROM publicacoes_enviadas
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+            LIMIT 1
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+        ))
 
-    resultado = cursor.fetchone()
+        if cursor.fetchone() is not None:
+            return True
 
-    conexao.close()
+        cursor.execute("""
+            SELECT estado
+            FROM controle_publicacao
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+            LIMIT 1
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+        ))
 
-    return resultado is not None
+        linha = cursor.fetchone()
+
+        return bool(
+            linha
+            and linha[0] in {
+                "reservada",
+                "enviando",
+                "confirmada",
+                "incerta",
+            }
+        )
+
+    finally:
+        conexao.close()
 
 
 # ============================================================
@@ -847,31 +2107,38 @@ def quantidade_publicada_ultima_hora(
 ):
     garantir_tabelas_seguranca()
 
-    conexao = sqlite3.connect(
-        CAMINHO_BANCO
-    )
+    conexao = _abrir_conexao_publicacao()
 
-    cursor = conexao.cursor()
+    try:
+        cursor = conexao.cursor()
 
-    cursor.execute("""
+        # A capacidade horária é consumida assim que a reserva é criada.
+        # Falhas depois desse ponto podem ter alcançado o serviço externo,
+        # portanto reservada/enviando/incerta também contam neste período.
+        cursor.execute("""
         SELECT COUNT(*)
-        FROM publicacoes_enviadas
+        FROM controle_publicacao
         WHERE canal = ?
           AND destino = ?
-          AND enviado_em >= datetime(
+          AND estado IN (
+              'reservada',
+              'enviando',
+              'incerta',
+              'confirmada'
+          )
+          AND reservado_em >= datetime(
               'now',
               '-1 hour'
           )
     """, (
         canal,
         str(destino)
-    ))
+        ))
 
-    quantidade = cursor.fetchone()[0]
+        return cursor.fetchone()[0]
 
-    conexao.close()
-
-    return quantidade
+    finally:
+        conexao.close()
 
 
 def validar_limite_horario(
@@ -901,47 +2168,1041 @@ def validar_limite_horario(
 
 
 # ============================================================
-# REGISTRAR ENVIO REAL CONFIRMADO
+# RESERVA E TRANSIÇÕES ATÔMICAS
 # ============================================================
+
+
+def _validar_publicacao_para_reserva(
+    fila_id,
+    canal,
+    destino,
+    mensagem,
+    status,
+    affiliate_url,
+):
+    canal_normalizado = str(canal).strip().lower()
+
+    if canal_normalizado == "telegram":
+        if not publicacao_ativa():
+            return False, "PUBLICACAO_ATIVA está desligada."
+
+        if modo_simulacao():
+            return False, "MODO_SIMULACAO está ligado."
+
+    elif canal_normalizado == "whatsapp":
+        if not ler_booleano("WHATSAPP_PUBLICACAO_ATIVA", False):
+            return False, "WHATSAPP_PUBLICACAO_ATIVA está desligada."
+
+        if ler_booleano("WHATSAPP_MODO_SIMULACAO", True):
+            return False, "WHATSAPP_MODO_SIMULACAO está ligado."
+
+    else:
+        return False, "Canal de publicação não autorizado."
+
+    for validador, valor in (
+        (validar_status, status),
+        (validar_mensagem, mensagem),
+        (validar_link_afiliado, affiliate_url),
+    ):
+        valido, motivo = validador(valor)
+
+        if not valido:
+            return False, motivo
+
+    valido, motivo = validar_prova_afiliado_fila(
+        fila_id=fila_id,
+        affiliate_url=affiliate_url,
+        mensagem=mensagem,
+    )
+
+    if not valido:
+        return False, motivo
+
+    valido, motivo = validar_conformidade_ml(
+        affiliate_url,
+        canal,
+    )
+
+    if not valido:
+        return False, motivo
+
+    return validar_destino_publicacao(
+        canal,
+        destino,
+    )
+
+
+def _quantidade_reservas_ultima_hora_cursor(
+    cursor,
+    canal,
+    destino,
+):
+    cursor.execute("""
+        SELECT COUNT(*)
+        FROM controle_publicacao
+        WHERE canal = ?
+          AND destino = ?
+          AND estado IN (
+              'reservada',
+              'enviando',
+              'incerta',
+              'confirmada'
+          )
+          AND reservado_em >= datetime(
+              'now',
+              '-1 hour'
+          )
+    """, (
+        canal,
+        str(destino),
+    ))
+
+    return cursor.fetchone()[0]
+
+
+def reservar_publicacao(
+    fila_id,
+    canal,
+    destino,
+    mensagem,
+):
+    """
+    Reserva uma publicação após confirmação humana.
+
+    Retorna (ok, motivo, token). O token existe somente em memória e nunca
+    deve ser escrito em logs, auditoria ou console.
+    """
+
+    garantir_tabelas_seguranca()
+
+    contexto = _carregar_contexto_confirmacao(fila_id)
+    if not contexto:
+        return False, "Promoção não encontrada na fila.", None
+
+    produto, status, affiliate_url, mensagem_atual = contexto
+    if mensagem_atual != mensagem:
+        return (
+            False,
+            "A mensagem foi alterada antes da confirmação humana.",
+            None,
+        )
+
+    valido, motivo = _validar_publicacao_para_reserva(
+        fila_id=fila_id,
+        canal=canal,
+        destino=destino,
+        mensagem=mensagem_atual,
+        status=status,
+        affiliate_url=affiliate_url,
+    )
+    if not valido:
+        return False, motivo, None
+
+    confirmacao_hash, motivo = _solicitar_confirmacao_humana(
+        fila_id=fila_id,
+        produto=produto,
+        canal=canal,
+        destino=destino,
+        mensagem=mensagem_atual,
+    )
+    if not confirmacao_hash:
+        return False, motivo, None
+
+    token_reserva = _gerar_token_reserva()
+    token_hash = _hash_token_reserva(token_reserva)
+    hash_mensagem = gerar_hash_mensagem(mensagem)
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        cursor.execute("""
+            SELECT status, affiliate_url, mensagem_final
+            FROM fila_publicacao
+            WHERE id = ?
+            LIMIT 1
+        """, (fila_id,))
+
+        fila = cursor.fetchone()
+
+        if not fila:
+            conexao.rollback()
+            return False, "Promoção não encontrada na fila.", None
+
+        status, affiliate_url, mensagem_atual = fila
+
+        if mensagem_atual != mensagem:
+            conexao.rollback()
+            return (
+                False,
+                "A mensagem foi alterada depois da confirmação humana.",
+                None,
+            )
+
+        if confirmacao_hash != _hash_confirmacao_humana(
+            fila_id,
+            canal,
+            destino,
+            gerar_hash_mensagem(mensagem_atual),
+        ):
+            conexao.rollback()
+            return False, "Confirmação humana não corresponde ao envio atual.", None
+
+        valido, motivo = _validar_publicacao_para_reserva(
+            fila_id=fila_id,
+            canal=canal,
+            destino=destino,
+            mensagem=mensagem_atual,
+            status=status,
+            affiliate_url=affiliate_url,
+        )
+
+        if not valido:
+            conexao.rollback()
+            return False, motivo, None
+
+        cursor.execute("""
+            SELECT 1
+            FROM publicacoes_enviadas
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+            LIMIT 1
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+        ))
+
+        if cursor.fetchone() is not None:
+            conexao.rollback()
+            return False, "Essa promoção já foi confirmada como publicada.", None
+
+        cursor.execute("""
+            SELECT estado
+            FROM controle_publicacao
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+            LIMIT 1
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+        ))
+
+        controle = cursor.fetchone()
+
+        if controle:
+            estado = controle[0]
+
+            if estado == "confirmada":
+                conexao.rollback()
+                return False, "Essa promoção já foi confirmada como publicada.", None
+
+            if estado == "incerta":
+                conexao.rollback()
+                return (
+                    False,
+                    "Publicação com resultado incerto exige reconciliação humana.",
+                    None,
+                )
+
+            if estado in {"reservada", "enviando"}:
+                conexao.rollback()
+                return (
+                    False,
+                    "Já existe uma reserva ativa para esta publicação.",
+                    None,
+                )
+
+        quantidade = _quantidade_reservas_ultima_hora_cursor(
+            cursor,
+            canal,
+            destino,
+        )
+
+        limite = max_publicacoes_hora()
+
+        if quantidade >= limite:
+            conexao.rollback()
+            return (
+                False,
+                f"Limite de publicações por hora atingido: {quantidade}/{limite}",
+                None,
+            )
+
+        if controle:
+            cursor.execute("""
+                UPDATE controle_publicacao
+                SET estado = 'reservada',
+                    token_hash = ?,
+                    hash_mensagem = ?,
+                    confirmacao_hash = ?,
+                    confirmado_humanamente_em = CURRENT_TIMESTAMP,
+                    tentativas = tentativas + 1,
+                    reservado_em = CURRENT_TIMESTAMP,
+                    envio_iniciado_em = NULL,
+                    confirmado_em = NULL,
+                    atualizado_em = CURRENT_TIMESTAMP,
+                    mensagem_id = NULL,
+                    motivo_ultimo_estado = 'Reserva criada após nova confirmação humana.'
+                WHERE fila_id = ?
+                  AND canal = ?
+                  AND destino = ?
+                  AND estado = 'cancelada_sem_envio'
+            """, (
+                token_hash,
+                hash_mensagem,
+                confirmacao_hash,
+                fila_id,
+                canal,
+                str(destino),
+            ))
+
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "A reserva deixou de estar disponível durante a transação."
+                )
+
+        else:
+            cursor.execute("""
+                INSERT INTO controle_publicacao (
+                    fila_id,
+                    canal,
+                    destino,
+                    estado,
+                    token_hash,
+                    hash_mensagem,
+                    confirmacao_hash,
+                    tentativas,
+                    reservado_em,
+                    confirmado_humanamente_em,
+                    atualizado_em,
+                    motivo_ultimo_estado
+                )
+                VALUES (?, ?, ?, 'reservada', ?, ?, ?, 1,
+                        CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                        'Reserva criada após confirmação humana.')
+            """, (
+                fila_id,
+                canal,
+                str(destino),
+                token_hash,
+                hash_mensagem,
+                confirmacao_hash,
+            ))
+
+        _registrar_auditoria_cursor(
+            cursor,
+            fila_id=fila_id,
+            canal=canal,
+            destino=destino,
+            acao="publicacao_reservada",
+            motivo="Reserva atômica criada após confirmação humana.",
+            mensagem=mensagem,
+        )
+
+        conexao.commit()
+        return True, "Reserva criada.", token_reserva
+
+    except sqlite3.Error:
+        conexao.rollback()
+        return False, "Não foi possível persistir a reserva de publicação.", None
+
+    except Exception:
+        conexao.rollback()
+        raise
+
+    finally:
+        conexao.close()
+
+
+def iniciar_envio_publicacao(
+    fila_id,
+    canal,
+    destino,
+    token_reserva,
+    mensagem=None,
+    bloqueio=None,
+):
+    """Confirma no banco que a próxima ação será externa."""
+
+    if not _validar_bloqueio_ativo(
+        bloqueio,
+        fila_id,
+        canal,
+        destino,
+    ):
+        return False, "Bloqueio exclusivo da publicação não está ativo."
+
+    token_hash = _hash_token_reserva(token_reserva)
+
+    if not token_hash:
+        return False, "Token de reserva inválido."
+
+    garantir_tabelas_seguranca()
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("""
+            UPDATE controle_publicacao
+            SET estado = 'enviando',
+                envio_iniciado_em = CURRENT_TIMESTAMP,
+                atualizado_em = CURRENT_TIMESTAMP,
+                motivo_ultimo_estado = 'Envio externo iniciado.'
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+              AND estado = 'reservada'
+              AND token_hash = ?
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+            token_hash,
+        ))
+
+        if cursor.rowcount != 1:
+            conexao.rollback()
+            return False, "Reserva inválida, expirada ou já utilizada."
+
+        _registrar_auditoria_cursor(
+            cursor,
+            fila_id=fila_id,
+            canal=canal,
+            destino=destino,
+            acao="publicacao_envio_iniciado",
+            motivo="Estado enviando persistido antes da chamada externa.",
+            mensagem=mensagem,
+        )
+        conexao.commit()
+        return True, "Envio autorizado para esta reserva."
+
+    except sqlite3.Error:
+        conexao.rollback()
+        return False, "Não foi possível persistir o início do envio."
+
+    finally:
+        conexao.close()
+
+
+def validar_autorizacao_envio(
+    fila_id,
+    canal,
+    destino,
+    token_reserva,
+    bloqueio,
+):
+    """Confere a autorização persistida imediatamente antes da ação externa."""
+
+    if not _validar_bloqueio_ativo(
+        bloqueio,
+        fila_id,
+        canal,
+        destino,
+    ):
+        return False, "Bloqueio exclusivo da publicação não está ativo."
+
+    token_hash = _hash_token_reserva(token_reserva)
+    if not token_hash:
+        return False, "Token de reserva inválido."
+
+    garantir_tabelas_seguranca()
+    conexao = _abrir_conexao_publicacao()
+    try:
+        linha = conexao.execute("""
+            SELECT 1
+            FROM controle_publicacao
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+              AND estado = 'enviando'
+              AND token_hash = ?
+            LIMIT 1
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+            token_hash,
+        )).fetchone()
+        if linha is None:
+            return False, "Reserva não está autorizada para envio externo."
+        return True, "Envio autorizado."
+    finally:
+        conexao.close()
+
+
+def cancelar_reserva_publicacao(
+    fila_id,
+    canal,
+    destino,
+    token_reserva,
+    motivo,
+    mensagem=None,
+):
+    """Cancela somente uma reserva que comprovadamente não iniciou envio."""
+
+    token_hash = _hash_token_reserva(token_reserva)
+
+    if not token_hash:
+        return False, "Token de reserva inválido."
+
+    garantir_tabelas_seguranca()
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("""
+            UPDATE controle_publicacao
+            SET estado = 'cancelada_sem_envio',
+                token_hash = NULL,
+                atualizado_em = CURRENT_TIMESTAMP,
+                motivo_ultimo_estado = ?
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+              AND estado = 'reservada'
+              AND token_hash = ?
+        """, (
+            motivo,
+            fila_id,
+            canal,
+            str(destino),
+            token_hash,
+        ))
+
+        if cursor.rowcount != 1:
+            conexao.rollback()
+            return False, "A reserva não pode mais ser cancelada."
+
+        _registrar_auditoria_cursor(
+            cursor,
+            fila_id=fila_id,
+            canal=canal,
+            destino=destino,
+            acao="publicacao_cancelada_sem_envio",
+            motivo=motivo,
+            mensagem=mensagem,
+        )
+        conexao.commit()
+        return True, "Reserva cancelada sem envio externo."
+
+    except sqlite3.Error:
+        conexao.rollback()
+        return False, "Não foi possível cancelar a reserva."
+
+    finally:
+        conexao.close()
+
+
+def marcar_publicacao_incerta(
+    fila_id,
+    canal,
+    destino,
+    token_reserva,
+    motivo,
+    mensagem=None,
+    bloqueio=None,
+):
+    """Bloqueia reenvio automático após qualquer resultado externo incerto."""
+
+    if not _validar_bloqueio_ativo(
+        bloqueio,
+        fila_id,
+        canal,
+        destino,
+    ):
+        return False, "Bloqueio exclusivo da publicação não está ativo."
+
+    token_hash = _hash_token_reserva(token_reserva)
+
+    if not token_hash:
+        return False, "Token de reserva inválido."
+
+    garantir_tabelas_seguranca()
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("""
+            UPDATE controle_publicacao
+            SET estado = 'incerta',
+                token_hash = NULL,
+                atualizado_em = CURRENT_TIMESTAMP,
+                motivo_ultimo_estado = ?
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+              AND estado = 'enviando'
+              AND token_hash = ?
+        """, (
+            motivo,
+            fila_id,
+            canal,
+            str(destino),
+            token_hash,
+        ))
+
+        if cursor.rowcount != 1:
+            conexao.rollback()
+            return False, "A reserva não estava em envio para marcar incerteza."
+
+        _registrar_auditoria_cursor(
+            cursor,
+            fila_id=fila_id,
+            canal=canal,
+            destino=destino,
+            acao="publicacao_incerta",
+            motivo=motivo,
+            mensagem=mensagem,
+        )
+        conexao.commit()
+        return True, "Publicação marcada como incerta."
+
+    except sqlite3.Error:
+        conexao.rollback()
+        return False, "Não foi possível persistir o resultado incerto."
+
+    finally:
+        conexao.close()
+
+
+def confirmar_publicacao(
+    fila_id,
+    canal,
+    destino,
+    token_reserva,
+    mensagem,
+    mensagem_id=None,
+    bloqueio=None,
+):
+    """Persiste sucesso externo e status da fila em uma única transação."""
+
+    if not _validar_bloqueio_ativo(
+        bloqueio,
+        fila_id,
+        canal,
+        destino,
+    ):
+        return False, "Bloqueio exclusivo da publicação não está ativo."
+
+    token_hash = _hash_token_reserva(token_reserva)
+
+    if not token_hash:
+        return False, "Token de reserva inválido."
+
+    garantir_tabelas_seguranca()
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("""
+            SELECT hash_mensagem
+            FROM controle_publicacao
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+              AND estado = 'enviando'
+              AND token_hash = ?
+            LIMIT 1
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+            token_hash,
+        ))
+
+        linha = cursor.fetchone()
+
+        if not linha or linha[0] != gerar_hash_mensagem(mensagem):
+            conexao.rollback()
+            return False, "Reserva inválida para confirmação."
+
+        cursor.execute("""
+            INSERT INTO publicacoes_enviadas (
+                fila_id,
+                canal,
+                destino,
+                hash_mensagem,
+                mensagem_id
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+            linha[0],
+            str(mensagem_id) if mensagem_id is not None else None,
+        ))
+
+        cursor.execute("""
+            UPDATE fila_publicacao
+            SET status = 'publicado'
+            WHERE id = ?
+              AND status = 'mensagem_pronta'
+        """, (fila_id,))
+
+        if cursor.rowcount != 1:
+            raise RuntimeError(
+                "A fila mudou antes da confirmação local do envio."
+            )
+
+        cursor.execute("""
+            UPDATE controle_publicacao
+            SET estado = 'confirmada',
+                token_hash = NULL,
+                confirmado_em = CURRENT_TIMESTAMP,
+                atualizado_em = CURRENT_TIMESTAMP,
+                mensagem_id = ?,
+                motivo_ultimo_estado = 'Envio externo confirmado e persistido.'
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+              AND estado = 'enviando'
+              AND token_hash = ?
+        """, (
+            str(mensagem_id) if mensagem_id is not None else None,
+            fila_id,
+            canal,
+            str(destino),
+            token_hash,
+        ))
+
+        if cursor.rowcount != 1:
+            raise RuntimeError(
+                "Não foi possível confirmar o controle da publicação."
+            )
+
+        _registrar_auditoria_cursor(
+            cursor,
+            fila_id=fila_id,
+            canal=canal,
+            destino=destino,
+            acao="publicacao_confirmada",
+            motivo="Resposta externa confirmada e persistida.",
+            mensagem=mensagem,
+        )
+        conexao.commit()
+        return True, "Publicação confirmada."
+
+    except sqlite3.Error:
+        conexao.rollback()
+        return False, "Não foi possível persistir a confirmação do envio."
+
+    except Exception:
+        conexao.rollback()
+        return False, "Não foi possível concluir a confirmação local do envio."
+
+    finally:
+        conexao.close()
+
+
+def reconciliar_publicacoes_interrompidas(
+    idade_minima_minutos=15,
+):
+    """
+    Reconciliação explícita para uso após interrupção confirmada do processo.
+
+    Nunca dispara envios. Reservas antigas são canceladas porque o envio não
+    havia iniciado; envios interrompidos tornam-se incertos e exigem revisão
+    humana antes de qualquer nova tentativa.
+    """
+
+    try:
+        idade = max(0, int(idade_minima_minutos))
+    except (TypeError, ValueError):
+        return False, "Idade mínima inválida.", None
+
+    garantir_tabelas_seguranca()
+    modificador = f"-{idade} minutes"
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        candidatos = cursor.execute("""
+            SELECT fila_id, canal, destino, estado
+            FROM controle_publicacao
+            WHERE estado IN ('reservada', 'enviando')
+              AND atualizado_em <= datetime('now', ?)
+        """, (modificador,)).fetchall()
+    except sqlite3.Error:
+        return False, "Não foi possível listar publicações para reconciliação.", None
+    finally:
+        conexao.close()
+
+    resultado = {
+        "reservadas_canceladas": 0,
+        "envios_incerto": 0,
+        "bloqueios_ativos": 0,
+    }
+
+    for fila_id, canal, destino, estado in candidatos:
+        try:
+            bloqueio = adquirir_bloqueio_publicacao(
+                fila_id,
+                canal,
+                destino,
+            )
+        except BloqueioPublicacaoOcupado:
+            # Um processo ainda detém esta publicação; não há evidência de
+            # interrupção e portanto a reconciliação conservadora não toca
+            # no estado nem invalida seu token.
+            resultado["bloqueios_ativos"] += 1
+            continue
+
+        try:
+            conexao = _abrir_conexao_publicacao()
+            try:
+                cursor = conexao.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
+
+                if estado == "reservada":
+                    novo_estado = "cancelada_sem_envio"
+                    acao = "reserva_cancelada_reconciliacao"
+                    motivo = "Reserva antiga cancelada em reconciliação explícita."
+                    contador = "reservadas_canceladas"
+                else:
+                    novo_estado = "incerta"
+                    acao = "publicacao_incerta_reconciliacao"
+                    motivo = "Processo interrompido após início de envio."
+                    contador = "envios_incerto"
+
+                cursor.execute(f"""
+                    UPDATE controle_publicacao
+                    SET estado = ?,
+                        token_hash = NULL,
+                        atualizado_em = CURRENT_TIMESTAMP,
+                        motivo_ultimo_estado = ?
+                    WHERE fila_id = ?
+                      AND canal = ?
+                      AND destino = ?
+                      AND estado = ?
+                      AND atualizado_em <= datetime('now', ?)
+                """, (
+                    novo_estado,
+                    motivo,
+                    fila_id,
+                    canal,
+                    destino,
+                    estado,
+                    modificador,
+                ))
+
+                if cursor.rowcount == 1:
+                    _registrar_auditoria_cursor(
+                        cursor,
+                        fila_id=fila_id,
+                        canal=canal,
+                        destino=destino,
+                        acao=acao,
+                        motivo=motivo,
+                    )
+                    resultado[contador] += 1
+
+                conexao.commit()
+            except Exception:
+                conexao.rollback()
+                raise
+            finally:
+                conexao.close()
+        except sqlite3.Error:
+            return False, "Não foi possível reconciliar publicações interrompidas.", None
+        finally:
+            bloqueio.liberar()
+
+    return (
+        True,
+        "Reconciliação concluída sem qualquer envio externo.",
+        resultado,
+    )
+
+
+def reconciliar_publicacao_incerta(
+    fila_id,
+    canal,
+    destino,
+    decisao,
+    confirmacao_humana,
+    motivo,
+    mensagem=None,
+    mensagem_id=None,
+):
+    """
+    Resolve uma incerteza somente após revisão humana fora do sistema.
+
+    Não é chamada pelos publicadores. "confirmar_envio" registra uma mensagem
+    que o operador verificou externamente; "liberar_nova_tentativa" exige
+    prova humana de que nada foi enviado e ainda exigirá um novo PUBLICAR.
+    """
+
+    decisoes = {
+        "confirmar_envio": "CONFIRMAR_ENVIO_INCERTO",
+        "liberar_nova_tentativa": "LIBERAR_INCERTA",
+    }
+
+    esperado = decisoes.get(decisao)
+
+    if not esperado or confirmacao_humana != esperado:
+        return False, "Reconciliação humana não confirmada."
+
+    if not isinstance(motivo, str) or len(motivo.strip()) < 10:
+        return False, "A reconciliação exige um motivo humano registrado."
+
+    garantir_tabelas_seguranca()
+    conexao = _abrir_conexao_publicacao()
+
+    try:
+        cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("""
+            SELECT hash_mensagem
+            FROM controle_publicacao
+            WHERE fila_id = ?
+              AND canal = ?
+              AND destino = ?
+              AND estado = 'incerta'
+            LIMIT 1
+        """, (
+            fila_id,
+            canal,
+            str(destino),
+        ))
+
+        linha = cursor.fetchone()
+
+        if not linha:
+            conexao.rollback()
+            return False, "Não há publicação incerta para reconciliar."
+
+        hash_mensagem = linha[0]
+
+        if mensagem is not None and gerar_hash_mensagem(mensagem) != hash_mensagem:
+            conexao.rollback()
+            return False, "A mensagem informada não corresponde à reserva incerta."
+
+        if decisao == "confirmar_envio":
+            cursor.execute("""
+                INSERT INTO publicacoes_enviadas (
+                    fila_id,
+                    canal,
+                    destino,
+                    hash_mensagem,
+                    mensagem_id
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                fila_id,
+                canal,
+                str(destino),
+                hash_mensagem,
+                str(mensagem_id) if mensagem_id is not None else None,
+            ))
+
+            cursor.execute("""
+                UPDATE fila_publicacao
+                SET status = 'publicado'
+                WHERE id = ?
+                  AND status IN ('mensagem_pronta', 'publicado')
+            """, (fila_id,))
+
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "A fila não está em estado compatível com confirmação humana."
+                )
+
+            cursor.execute("""
+                UPDATE controle_publicacao
+                SET estado = 'confirmada',
+                    token_hash = NULL,
+                    confirmado_em = CURRENT_TIMESTAMP,
+                    atualizado_em = CURRENT_TIMESTAMP,
+                    mensagem_id = ?,
+                    motivo_ultimo_estado = ?
+                WHERE fila_id = ?
+                  AND canal = ?
+                  AND destino = ?
+                  AND estado = 'incerta'
+            """, (
+                str(mensagem_id) if mensagem_id is not None else None,
+                motivo.strip(),
+                fila_id,
+                canal,
+                str(destino),
+            ))
+
+            acao = "publicacao_incerta_confirmada_humanamente"
+
+        else:
+            cursor.execute("""
+                UPDATE controle_publicacao
+                SET estado = 'cancelada_sem_envio',
+                    token_hash = NULL,
+                    atualizado_em = CURRENT_TIMESTAMP,
+                    motivo_ultimo_estado = ?
+                WHERE fila_id = ?
+                  AND canal = ?
+                  AND destino = ?
+                  AND estado = 'incerta'
+            """, (
+                motivo.strip(),
+                fila_id,
+                canal,
+                str(destino),
+            ))
+
+            acao = "publicacao_incerta_liberada_humanamente"
+
+        _registrar_auditoria_cursor(
+            cursor,
+            fila_id=fila_id,
+            canal=canal,
+            destino=destino,
+            acao=acao,
+            motivo=motivo.strip(),
+            mensagem=mensagem,
+        )
+        conexao.commit()
+        return True, "Reconciliação humana concluída."
+
+    except sqlite3.Error:
+        conexao.rollback()
+        return False, "Não foi possível concluir a reconciliação humana."
+
+    except Exception:
+        conexao.rollback()
+        return False, "Reconciliação humana interrompida por estado incompatível."
+
+    finally:
+        conexao.close()
+
 
 def registrar_envio_confirmado(
     fila_id,
     canal,
     destino,
     mensagem,
-    mensagem_id=None
+    mensagem_id=None,
+    token_reserva=None,
+    bloqueio=None,
 ):
-    garantir_tabelas_seguranca()
+    """Compatibilidade segura: confirmação exige reserva válida."""
 
-    hash_mensagem = gerar_hash_mensagem(
-        mensagem
+    return confirmar_publicacao(
+        fila_id=fila_id,
+        canal=canal,
+        destino=destino,
+        token_reserva=token_reserva,
+        mensagem=mensagem,
+        mensagem_id=mensagem_id,
+        bloqueio=bloqueio,
     )
-
-    conexao = sqlite3.connect(
-        CAMINHO_BANCO
-    )
-
-    cursor = conexao.cursor()
-
-    cursor.execute("""
-        INSERT INTO publicacoes_enviadas (
-            fila_id,
-            canal,
-            destino,
-            hash_mensagem,
-            mensagem_id
-        )
-        VALUES (?, ?, ?, ?, ?)
-    """, (
-        fila_id,
-        canal,
-        str(destino),
-        hash_mensagem,
-        mensagem_id
-    ))
-
-    conexao.commit()
-    conexao.close()
 
 
 # ============================================================

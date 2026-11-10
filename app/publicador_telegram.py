@@ -5,11 +5,24 @@ import httpx
 from dotenv import load_dotenv
 
 from seguranca_publicacao import (
+    BloqueioPublicacaoOcupado,
+    adquirir_bloqueio_publicacao,
+    cancelar_reserva_publicacao,
+    confirmar_publicacao,
+    garantir_tabelas_seguranca,
+    iniciar_envio_publicacao,
+    marcar_publicacao_incerta,
+    validar_autorizacao_envio,
     validar_publicacao_real,
     registrar_auditoria,
-    registrar_envio_confirmado,
+    reservar_publicacao,
     modo_simulacao,
     publicacao_ativa
+)
+
+from caminhos import (
+    exigir_banco_existente,
+    resolver_caminho_banco,
 )
 
 from desempenho import registrar_publicacao
@@ -18,7 +31,7 @@ from desempenho import registrar_publicacao
 load_dotenv()
 
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 TELEGRAM_BOT_TOKEN = os.getenv(
     "TELEGRAM_BOT_TOKEN"
@@ -37,7 +50,7 @@ CANAL = "telegram"
 
 def listar_promocoes():
     conexao = sqlite3.connect(
-        CAMINHO_BANCO
+        exigir_banco_existente(CAMINHO_BANCO)
     )
 
     cursor = conexao.cursor()
@@ -74,7 +87,7 @@ def listar_promocoes():
 
 def buscar_promocao(id_fila):
     conexao = sqlite3.connect(
-        CAMINHO_BANCO
+        exigir_banco_existente(CAMINHO_BANCO)
     )
 
     cursor = conexao.cursor()
@@ -106,7 +119,22 @@ def buscar_promocao(id_fila):
 # ENVIAR PARA TELEGRAM
 # ============================================================
 
-def enviar_para_telegram(mensagem):
+def enviar_para_telegram(
+    mensagem,
+    fila_id=None,
+    token_reserva=None,
+    bloqueio=None,
+):
+    autorizado, motivo = validar_autorizacao_envio(
+        fila_id,
+        CANAL,
+        TELEGRAM_CHAT_ID,
+        token_reserva,
+        bloqueio,
+    )
+    if not autorizado:
+        raise RuntimeError("Envio ao Telegram bloqueado: " + motivo)
+
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError(
             "TELEGRAM_BOT_TOKEN não configurado."
@@ -145,35 +173,6 @@ def enviar_para_telegram(mensagem):
         )
 
     return dados["result"]
-
-
-# ============================================================
-# MARCAR COMO PUBLICADO
-# ============================================================
-
-def marcar_publicado(id_fila):
-    conexao = sqlite3.connect(
-        CAMINHO_BANCO
-    )
-
-    cursor = conexao.cursor()
-
-    cursor.execute("""
-        UPDATE fila_publicacao
-        SET status = 'publicado'
-        WHERE id = ?
-          AND status = 'mensagem_pronta'
-    """, (
-        id_fila,
-    ))
-
-    conexao.commit()
-
-    alterados = cursor.rowcount
-
-    conexao.close()
-
-    return alterados > 0
 
 
 # ============================================================
@@ -244,148 +243,174 @@ def publicar(promocao):
             mensagem=mensagem_final
         )
 
-        return
+        return False
 
     # ========================================================
-    # CONFIRMAÇÃO HUMANA
+    # RESERVA ATÔMICA COM CONFIRMAÇÃO HUMANA NA CAMADA DE SEGURANÇA
     # ========================================================
 
-    print(
-        "\n⚠️ ENVIO REAL AUTORIZADO PELAS TRAVAS."
+    reservado, motivo, token_reserva = reservar_publicacao(
+        fila_id=id_fila,
+        canal=CANAL,
+        destino=TELEGRAM_CHAT_ID,
+        mensagem=mensagem_final,
     )
 
-    confirmacao = input(
-        "Digite PUBLICAR para confirmar: "
-    ).strip()
-
-    if confirmacao != "PUBLICAR":
-        print(
-            "❌ Publicação cancelada."
-        )
-
+    if not reservado:
         registrar_auditoria(
             fila_id=id_fila,
             canal=CANAL,
             destino=TELEGRAM_CHAT_ID,
-            acao="publicacao_cancelada",
-            motivo="Confirmação humana não realizada.",
-            mensagem=mensagem_final
+            acao="publicacao_reserva_bloqueada",
+            motivo=motivo,
+            mensagem=mensagem_final,
         )
 
-        return
+        print(
+            "\n🔒 ENVIO REAL BLOQUEADO"
+        )
 
-    # ========================================================
-    # ENVIO REAL
-    # ========================================================
+        print(
+            "Motivo:",
+            motivo,
+        )
+
+        return False
 
     try:
-        resultado = enviar_para_telegram(
-            mensagem_final
+        bloqueio = adquirir_bloqueio_publicacao(
+            id_fila,
+            CANAL,
+            TELEGRAM_CHAT_ID,
         )
-
-        mensagem_id = resultado.get(
-            "message_id"
-        )
-
-        # ----------------------------------------------------
-        # REGISTRA ANTI-DUPLICAÇÃO
-        # ----------------------------------------------------
-
-        registrar_envio_confirmado(
+    except BloqueioPublicacaoOcupado:
+        cancelar_reserva_publicacao(
             fila_id=id_fila,
             canal=CANAL,
             destino=TELEGRAM_CHAT_ID,
+            token_reserva=token_reserva,
+            motivo="Outro processo ainda controla esta publicação.",
             mensagem=mensagem_final,
-            mensagem_id=str(mensagem_id)
+        )
+        print("\n🔒 PUBLICAÇÃO JÁ ESTÁ EM PROCESSAMENTO.")
+        return False
+
+    with bloqueio:
+        iniciou, motivo = iniciar_envio_publicacao(
+            fila_id=id_fila,
+            canal=CANAL,
+            destino=TELEGRAM_CHAT_ID,
+            token_reserva=token_reserva,
+            mensagem=mensagem_final,
+            bloqueio=bloqueio,
         )
 
-        # ----------------------------------------------------
-        # MUDA STATUS DA FILA
-        # ----------------------------------------------------
-
-        marcou_publicado = marcar_publicado(
-            id_fila
-        )
-
-        # ----------------------------------------------------
-        # CRIA MEMÓRIA DE DESEMPENHO
-        # ----------------------------------------------------
-
-        desempenho_ok, desempenho_motivo = (
-            registrar_publicacao(
+        if not iniciou:
+            cancelar_reserva_publicacao(
                 fila_id=id_fila,
                 canal=CANAL,
-                mensagem_id=str(mensagem_id)
+                destino=TELEGRAM_CHAT_ID,
+                token_reserva=token_reserva,
+                motivo="Falha antes de iniciar o envio externo.",
+                mensagem=mensagem_final,
             )
-        )
+            print("\n❌ NÃO FOI POSSÍVEL INICIAR O ENVIO.")
+            return False
 
-        # ----------------------------------------------------
-        # AUDITORIA
-        # ----------------------------------------------------
+        try:
+            resultado = enviar_para_telegram(
+                mensagem_final,
+                fila_id=id_fila,
+                token_reserva=token_reserva,
+                bloqueio=bloqueio,
+            )
+            mensagem_id = resultado.get("message_id")
+        except Exception:
+            marcou_incerta, _ = marcar_publicacao_incerta(
+                fila_id=id_fila,
+                canal=CANAL,
+                destino=TELEGRAM_CHAT_ID,
+                token_reserva=token_reserva,
+                motivo=(
+                    "Falha ou confirmação inconclusiva depois do início "
+                    "do envio ao Telegram."
+                ),
+                mensagem=mensagem_final,
+                bloqueio=bloqueio,
+            )
+            print("\n❌ ENVIO INCONCLUSIVO.")
+            print("A publicação foi bloqueada para reenvio automático.")
+            if not marcou_incerta:
+                print("A reconciliação manual deverá verificar o estado persistido.")
+            return False
 
-        registrar_auditoria(
+        confirmado, motivo = confirmar_publicacao(
             fila_id=id_fila,
             canal=CANAL,
             destino=TELEGRAM_CHAT_ID,
-            acao="publicacao_confirmada",
-            motivo=(
-                f"Telegram message_id="
-                f"{mensagem_id}"
-            ),
-            mensagem=mensagem_final
+            token_reserva=token_reserva,
+            mensagem=mensagem_final,
+            mensagem_id=mensagem_id,
+            bloqueio=bloqueio,
         )
 
-        print(
-            "\n✅ PUBLICAÇÃO CONFIRMADA."
-        )
-
-        print(
-            "Message ID:",
-            mensagem_id
-        )
-
-        if marcou_publicado:
-            print(
-                "✅ Status alterado para: publicado"
+        if not confirmado:
+            marcar_publicacao_incerta(
+                fila_id=id_fila,
+                canal=CANAL,
+                destino=TELEGRAM_CHAT_ID,
+                token_reserva=token_reserva,
+                motivo=(
+                    "Telegram aceitou a mensagem, mas a confirmação local "
+                    "não foi concluída."
+                ),
+                mensagem=mensagem_final,
+                bloqueio=bloqueio,
             )
+            print("\n⚠️ ENVIO COM RESULTADO INCERTO.")
+            print("Nenhum reenvio automático será realizado.")
+            return False
 
-        else:
-            print(
-                "⚠️ Não foi possível alterar "
-                "o status da fila."
-            )
-
-        if desempenho_ok:
-            print(
-                "🧠 Desempenho registrado no banco."
-            )
-
-        else:
-            print(
-                "⚠️ Registro de desempenho:"
-            )
-
-            print(
-                desempenho_motivo
-            )
-
-    except Exception as erro:
-        registrar_auditoria(
+    # Métricas são secundárias: o sucesso principal já foi gravado em uma
+    # transação atômica e não pode ser revertido por falha analítica.
+    try:
+        desempenho_ok, desempenho_motivo = registrar_publicacao(
             fila_id=id_fila,
             canal=CANAL,
-            destino=TELEGRAM_CHAT_ID,
-            acao="erro_publicacao",
-            motivo=str(erro),
-            mensagem=mensagem_final
+            mensagem_id=str(mensagem_id),
+        )
+    except Exception:
+        desempenho_ok = False
+        desempenho_motivo = "Registro de desempenho indisponível."
+
+    print(
+        "\n✅ PUBLICAÇÃO CONFIRMADA."
+    )
+
+    print(
+        "Message ID:",
+        mensagem_id,
+    )
+
+    print(
+        "✅ Status alterado para: publicado"
+    )
+
+    if desempenho_ok:
+        print(
+            "🧠 Desempenho registrado no banco."
+        )
+
+    else:
+        print(
+            "⚠️ Registro de desempenho:"
         )
 
         print(
-            "\n❌ ERRO NO ENVIO:"
+            desempenho_motivo
         )
 
-        print(
-            erro
-        )
+    return True
 
 
 # ============================================================
@@ -393,6 +418,9 @@ def publicar(promocao):
 # ============================================================
 
 def executar():
+    # Migração é uma ação explícita do fluxo executável, nunca da importação.
+    garantir_tabelas_seguranca()
+
     print(
         "\nPUBLICADOR TELEGRAM\n"
     )

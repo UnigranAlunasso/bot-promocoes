@@ -1,9 +1,11 @@
 import sqlite3
+from pathlib import Path
 
 from caracteristicas_copy import analisar_titulo
+from caminhos import resolver_caminho_banco
 
 
-CAMINHO_BANCO = "data/promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 
 # ============================================================
@@ -173,7 +175,22 @@ def registrar_publicacao(
     canal,
     mensagem_id=None
 ):
-    garantir_tabela_desempenho()
+    # A migração operacional cria a tabela. Após o envio externo confirmado,
+    # esta rotina nunca deve abrir uma janela de DDL implícito.
+    conexao_verificacao = sqlite3.connect(
+        Path(CAMINHO_BANCO).resolve().as_uri() + "?mode=ro",
+        uri=True,
+    )
+    try:
+        tabela = conexao_verificacao.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'desempenho_publicacao'
+        """).fetchone()
+    finally:
+        conexao_verificacao.close()
+
+    if not tabela:
+        return False, "Estrutura de desempenho não migrada."
 
     conexao = sqlite3.connect(
         CAMINHO_BANCO

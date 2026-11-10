@@ -19,6 +19,7 @@ from gerar_promocao import (
 from llm_router import (
     PROVEDOR_COPY_PADRAO,
 )
+from caminhos import resolver_caminho_banco
 
 
 # ============================================================
@@ -29,11 +30,7 @@ BASE_DIR = Path(
     __file__
 ).resolve().parent.parent
 
-DB_PATH = (
-    BASE_DIR
-    / "data"
-    / "promocoes.db"
-)
+DB_PATH = resolver_caminho_banco()
 
 
 # ============================================================

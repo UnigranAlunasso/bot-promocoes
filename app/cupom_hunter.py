@@ -2,13 +2,14 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from caminhos import resolver_caminho_banco
+
 
 # ============================================================
 # CAMINHOS
 # ============================================================
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-CAMINHO_BANCO = BASE_DIR / "data" / "promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 
 
 # ============================================================

@@ -18,6 +18,7 @@ import httpx
 from dotenv import load_dotenv
 
 from revalidar_oferta import revalidar_fila
+from caminhos import resolver_caminho_banco
 
 
 # ============================================================
@@ -25,7 +26,7 @@ from revalidar_oferta import revalidar_fila
 # ============================================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-CAMINHO_BANCO = BASE_DIR / "data" / "promocoes.db"
+CAMINHO_BANCO = resolver_caminho_banco()
 ENV_PATH = BASE_DIR / ".env"
 
 load_dotenv(ENV_PATH)
