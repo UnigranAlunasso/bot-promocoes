@@ -16,6 +16,9 @@ def resolver_caminho_banco(caminho_explicito=None):
     transformar uma mudança de CWD em outro banco silencioso.
     """
 
+    if caminho_explicito is not None and not str(caminho_explicito).strip():
+        raise ValueError("O caminho explícito do banco não pode ser vazio.")
+
     valor = (
         caminho_explicito
         if caminho_explicito is not None
@@ -50,6 +53,19 @@ def exigir_banco_existente(caminho=None):
         )
 
     return caminho_resolvido
+
+
+def validar_conexao_banco(conexao, caminho):
+    """Exige main na origem certa, sem anexos nem objetos TEMP que a ocultem."""
+    esperado = exigir_banco_existente(caminho)
+    bancos = conexao.execute("PRAGMA database_list").fetchall()
+    principais = [r[2] for r in bancos if r[1] == "main"]
+    if len(principais) != 1 or not principais[0] or Path(principais[0]).resolve() != esperado:
+        raise RuntimeError("Identidade da conexão SQLite diverge do banco solicitado.")
+    if any(r[1] not in {"main", "temp"} for r in bancos):
+        raise RuntimeError("Conexão de migração contém outro banco anexado; operação bloqueada.")
+    if conexao.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone():
+        raise RuntimeError("Conexão contém objetos TEMP; identidade das consultas não pode ser garantida.")
 
 
 def caminho_bloqueios_publicacao(caminho_banco=None):

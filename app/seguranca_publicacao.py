@@ -12,10 +12,17 @@ from urllib.parse import (
 
 from dotenv import load_dotenv
 
+from esquema_fila import (
+    identificador_sqlite,
+    indice_fila_item_data_valido as _indice_fila_item_data_valido,
+    validar_contrato_fila,
+)
+
 from caminhos import (
     caminho_bloqueios_publicacao,
     exigir_banco_existente,
     resolver_caminho_banco,
+    validar_conexao_banco,
 )
 
 
@@ -124,13 +131,14 @@ ESTADOS_CONTROLE_PUBLICACAO = {
 }
 
 
-def _abrir_conexao_publicacao():
+def _abrir_conexao_publicacao(caminho_banco=None):
     caminho = exigir_banco_existente(
-        CAMINHO_BANCO
+        CAMINHO_BANCO if caminho_banco is None else caminho_banco
     )
 
     conexao = sqlite3.connect(
-        caminho,
+        caminho.as_uri() + "?mode=rw",
+        uri=True,
         timeout=10,
     )
 
@@ -153,7 +161,7 @@ def _tabela_existe(cursor, nome):
         SELECT 1
         FROM sqlite_master
         WHERE type = 'table'
-          AND name = ?
+          AND name = ? COLLATE NOCASE
         LIMIT 1
         """,
         (nome,),
@@ -187,31 +195,39 @@ def _controle_tem_indice_unico(cursor):
     return False
 
 
-def _indice_fila_item_data_valido(cursor):
-    """Exige exatamente o índice UNIQUE(item_id, data_operacional).
+def _estado_indice_fila_item_data(cursor):
+    """Distingue ausência de definição incompatível, inclusive nomes ocupados."""
 
-    A simples presença do nome do índice não é suficiente: um índice parcial,
-    não único ou com colunas extras não protege a deduplicação operacional.
-    """
+    objetos = cursor.execute("""
+        SELECT type, tbl_name
+        FROM sqlite_master
+        WHERE name = 'ux_fila_item_data' COLLATE NOCASE
+          AND type IN ('index', 'table', 'view')
+    """).fetchall()
 
-    for indice in cursor.execute(
-        "PRAGMA index_list(fila_publicacao)"
-    ).fetchall():
-        # seq, name, unique, origin, partial
-        if indice[1] != "ux_fila_item_data":
-            continue
-        if not indice[2] or (len(indice) > 4 and indice[4]):
-            return False
-        nome = indice[1].replace("'", "''")
-        colunas = [
-            linha[2]
-            for linha in cursor.execute(
-                f"PRAGMA index_xinfo('{nome}')"
-            )
-            if linha[5] == 1
-        ]
-        return colunas == ["item_id", "data_operacional"]
-    return False
+    if not objetos:
+        return "ausente"
+
+    if (
+        len(objetos) == 1
+        and objetos[0][0] == "index"
+        and identificador_sqlite(objetos[0][1]) == "FILA_PUBLICACAO"
+        and _indice_fila_item_data_valido(cursor)
+    ):
+        return "valido"
+
+    return "incompativel"
+
+
+def _colunas_fila_item_data_ausentes(cursor):
+    """Exige as colunas usadas pela migração e pelo índice sem alterar a fila."""
+
+    existentes = {
+        identificador_sqlite(linha[1])
+        for linha in cursor.execute("PRAGMA table_info(fila_publicacao)")
+    }
+    return sorted(nome for nome in ("id", "item_id", "data_operacional")
+                  if identificador_sqlite(nome) not in existentes)
 
 
 def _controle_tem_esquema_esperado(cursor):
@@ -434,7 +450,7 @@ def _validar_bloqueio_ativo(
     )
 
 
-def aplicar_migracao_publicacao():
+def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_identidade=None):
     """
     Aplica a migração já pré-verificada da camada de publicação.
 
@@ -442,11 +458,21 @@ def aplicar_migracao_publicacao():
     publicadores. O comando migrar_publicacao.py é seu único ponto de uso.
     """
 
-    conexao = _abrir_conexao_publicacao()
+    caminho = exigir_banco_existente(CAMINHO_BANCO if caminho_banco is None else caminho_banco)
+    propria = conexao is None
+    if propria:
+        conexao = _abrir_conexao_publicacao(caminho)
 
+    transacao_iniciada = False
     try:
+        validar_conexao_banco(conexao, caminho)
+        if conexao.in_transaction:
+            raise RuntimeError("Conexão de migração já possui uma transação pendente.")
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
+        transacao_iniciada = True
+        if verificar_identidade is not None:
+            verificar_identidade()
 
         if not _tabela_existe(
             cursor,
@@ -455,6 +481,18 @@ def aplicar_migracao_publicacao():
             raise RuntimeError(
                 "Migração interrompida: fila_publicacao não existe."
             )
+
+        colunas_ausentes = _colunas_fila_item_data_ausentes(cursor)
+        if colunas_ausentes:
+            raise RuntimeError(
+                "Migração interrompida: fila_publicacao não possui as colunas "
+                "obrigatórias: " + ", ".join(colunas_ausentes)
+            )
+
+        try:
+            validar_contrato_fila(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Migração interrompida: {erro}") from erro
 
         duplicidades_fila = cursor.execute("""
             SELECT COUNT(*)
@@ -481,19 +519,13 @@ def aplicar_migracao_publicacao():
                 "campos item_id/data_operacional nulos."
             )
 
-        if _tabela_existe(cursor, "fila_publicacao") and not _indice_fila_item_data_valido(cursor):
-            indice_existente = cursor.execute("""
-                SELECT 1
-                FROM sqlite_master
-                WHERE type = 'index'
-                  AND name = 'ux_fila_item_data'
-            """).fetchone()
-            if indice_existente:
-                raise RuntimeError(
-                    "Migração interrompida: ux_fila_item_data existe, mas "
-                    "não é exatamente UNIQUE(item_id, data_operacional) "
-                    "não parcial; revise-o manualmente."
-                )
+        if _estado_indice_fila_item_data(cursor) == "incompativel":
+            raise RuntimeError(
+                "Migração interrompida: ux_fila_item_data possui nome ocupado "
+                "ou não é exatamente UNIQUE(item_id, data_operacional) "
+                "não parcial com collations consistentes com as colunas; "
+                "revise-o manualmente."
+            )
 
         if _tabela_existe(cursor, "controle_publicacao"):
             if not _controle_tem_esquema_esperado(cursor):
@@ -896,33 +928,41 @@ def aplicar_migracao_publicacao():
                 ON CONFLICT(fila_id, canal, destino) DO NOTHING
             """)
 
+        if verificar_identidade is not None:
+            verificar_identidade()
         conexao.commit()
 
     except Exception:
-        conexao.rollback()
+        if transacao_iniciada:
+            conexao.rollback()
         raise
 
     finally:
-        conexao.close()
+        if propria:
+            conexao.close()
 
 
 def pre_verificar_migracao_publicacao(
     caminho_banco=None,
+    *, conexao=None,
 ):
     """Diagnóstico somente leitura para a migração operacional."""
 
     caminho = exigir_banco_existente(
-        caminho_banco
-        or CAMINHO_BANCO
+        CAMINHO_BANCO if caminho_banco is None else caminho_banco
     )
-    conexao = sqlite3.connect(
-        caminho.as_uri() + "?mode=ro",
-        uri=True,
-    )
+    propria = conexao is None
+    if propria:
+        conexao = sqlite3.connect(
+            caminho.as_uri() + "?mode=ro",
+            uri=True,
+        )
 
     try:
+        validar_conexao_banco(conexao, caminho)
         cursor = conexao.cursor()
         diagnostico = {
+            "caminho_banco": str(caminho),
             "integridade": cursor.execute(
                 "PRAGMA integrity_check"
             ).fetchone()[0],
@@ -934,7 +974,11 @@ def pre_verificar_migracao_publicacao(
             "controles_inconsistentes": 0,
             "historicos_inconsistentes": 0,
             "duplicidades_historico": 0,
+            "estado_indice_fila": None,
+            "indice_fila_ausente": False,
             "indice_fila_invalido": False,
+            "colunas_fila_ausentes": [],
+            "erro_contrato_fila": None,
             "esquema_controle_incompativel": False,
         }
 
@@ -947,11 +991,30 @@ def pre_verificar_migracao_publicacao(
             )
             return diagnostico
 
-        if not _indice_fila_item_data_valido(cursor):
+        diagnostico["colunas_fila_ausentes"] = _colunas_fila_item_data_ausentes(cursor)
+        if diagnostico["colunas_fila_ausentes"]:
+            diagnostico["erros"].append(
+                "fila_publicacao não possui as colunas obrigatórias: "
+                + ", ".join(diagnostico["colunas_fila_ausentes"])
+            )
+            return diagnostico
+
+        try:
+            validar_contrato_fila(cursor)
+        except ValueError as erro:
+            diagnostico["erro_contrato_fila"] = str(erro)
+            diagnostico["erros"].append(str(erro))
+            return diagnostico
+
+        estado_indice = _estado_indice_fila_item_data(cursor)
+        diagnostico["estado_indice_fila"] = estado_indice
+        diagnostico["indice_fila_ausente"] = estado_indice == "ausente"
+        if estado_indice == "incompativel":
             diagnostico["indice_fila_invalido"] = True
             diagnostico["erros"].append(
-                "ux_fila_item_data ausente ou diferente de "
-                "UNIQUE(item_id, data_operacional) não parcial."
+                "ux_fila_item_data possui nome ocupado ou é diferente de "
+                "UNIQUE(item_id, data_operacional) não parcial com "
+                "collations consistentes com as colunas."
             )
 
         diagnostico["duplicidades_fila"] = cursor.execute("""
@@ -1100,21 +1163,25 @@ def pre_verificar_migracao_publicacao(
         return diagnostico
 
     finally:
-        conexao.close()
+        if propria:
+            conexao.close()
 
 
-def garantir_tabelas_seguranca():
+def garantir_tabelas_seguranca(caminho_banco=None, *, conexao=None):
     """Exige estrutura já migrada; nunca executa DDL ou migração."""
 
     caminho = exigir_banco_existente(
-        CAMINHO_BANCO
+        CAMINHO_BANCO if caminho_banco is None else caminho_banco
     )
-    conexao = sqlite3.connect(
-        caminho.as_uri() + "?mode=ro",
-        uri=True,
-    )
+    propria = conexao is None
+    if propria:
+        conexao = sqlite3.connect(
+            caminho.as_uri() + "?mode=ro",
+            uri=True,
+        )
 
     try:
+        validar_conexao_banco(conexao, caminho)
         cursor = conexao.cursor()
         obrigatorias = {
             "fila_publicacao",
@@ -1125,7 +1192,7 @@ def garantir_tabelas_seguranca():
             "desempenho_publicacao",
         }
         existentes = {
-            linha[0]
+            identificador_sqlite(linha[0])
             for linha in cursor.execute("""
                 SELECT name
                 FROM sqlite_master
@@ -1133,7 +1200,7 @@ def garantir_tabelas_seguranca():
             """)
         }
         faltando = sorted(
-            obrigatorias - existentes
+            nome for nome in obrigatorias if identificador_sqlite(nome) not in existentes
         )
 
         if faltando:
@@ -1143,10 +1210,16 @@ def garantir_tabelas_seguranca():
                 + ", ".join(faltando)
             )
 
+        try:
+            validar_contrato_fila(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Estrutura da fila incompatível: {erro}") from erro
+
         if not _indice_fila_item_data_valido(cursor):
             raise RuntimeError(
                 "Estrutura de publicação não migrada: ux_fila_item_data "
-                "precisa ser UNIQUE(item_id, data_operacional) não parcial. "
+                "precisa ser UNIQUE(item_id, data_operacional) não parcial "
+                "com collations consistentes com as colunas. "
                 "Execute migrar_publicacao.py --aplicar."
             )
 
@@ -1165,7 +1238,8 @@ def garantir_tabelas_seguranca():
             )
 
     finally:
-        conexao.close()
+        if propria:
+            conexao.close()
 
 
 def registrar_teste_tecnico(

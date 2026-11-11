@@ -1,34 +1,17 @@
 import sqlite3
 from datetime import datetime, timedelta
 
+from esquema_fila import (
+    indice_fila_item_data_valido as _indice_fila_item_data_valido,
+    validar_contrato_fila,
+)
+
 from caminhos import (
     exigir_banco_existente,
     resolver_caminho_banco,
 )
 
 CAMINHO_BANCO = resolver_caminho_banco()
-
-
-def _indice_fila_item_data_valido(cursor):
-    """Verifica a garantia efetiva contra duplicidade operacional."""
-
-    for indice in cursor.execute(
-        "PRAGMA index_list(fila_publicacao)"
-    ).fetchall():
-        if indice[1] != "ux_fila_item_data":
-            continue
-        if not indice[2] or (len(indice) > 4 and indice[4]):
-            return False
-        nome = indice[1].replace("'", "''")
-        colunas = [
-            linha[2]
-            for linha in cursor.execute(
-                f"PRAGMA index_xinfo('{nome}')"
-            )
-            if linha[5] == 1
-        ]
-        return colunas == ["item_id", "data_operacional"]
-    return False
 
 
 # ============================================================
@@ -83,13 +66,19 @@ def criar_tabela_fila():
             SELECT 1
             FROM sqlite_master
             WHERE type = 'table'
-              AND name = 'fila_publicacao'
+              AND name = 'fila_publicacao' COLLATE NOCASE
             LIMIT 1
         """).fetchone()
+        if tabela:
+            try:
+                validar_contrato_fila(cursor)
+            except ValueError as erro:
+                raise RuntimeError(f"Estrutura da fila incompatível: {erro}") from erro
         if not tabela or not _indice_fila_item_data_valido(cursor):
             raise RuntimeError(
                 "Fila de publicação não migrada ou sem UNIQUE(item_id, "
-                "data_operacional) não parcial. Execute "
+                "data_operacional) não parcial com collations consistentes "
+                "com as colunas. Execute "
                 "migrar_publicacao.py --aplicar antes de inserir candidatos."
             )
 
