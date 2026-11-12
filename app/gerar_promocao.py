@@ -13,6 +13,7 @@ from cupom_hunter import (
     calcular_desconto
 )
 from caminhos import resolver_caminho_banco
+from seguranca_publicacao import garantir_seguranca_operacional
 
 
 CAMINHO_BANCO = resolver_caminho_banco()
@@ -292,8 +293,21 @@ def salvar_mensagem_final(
         CAMINHO_BANCO
     )
 
-    cursor = conexao.cursor()
+    try:
+        return _persistir_mensagem(conexao, id_fila, texto, titulo_ia,
+                                   titulo_ia_provedor, titulo_final, titulo_origem)
+    except BaseException:
+        conexao.rollback()
+        raise
+    finally:
+        conexao.close()
 
+
+def _persistir_mensagem(conexao, id_fila, texto, titulo_ia,
+                       titulo_ia_provedor, titulo_final, titulo_origem):
+    cursor = conexao.cursor()
+    cursor.execute("BEGIN IMMEDIATE")
+    garantir_seguranca_operacional(conexao=conexao)
     cursor.execute("""
         UPDATE fila_publicacao
 
@@ -320,8 +334,6 @@ def salvar_mensagem_final(
     conexao.commit()
 
     alterados = cursor.rowcount
-
-    conexao.close()
 
     return alterados > 0
 

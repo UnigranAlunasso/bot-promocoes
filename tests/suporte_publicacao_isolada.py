@@ -1,0 +1,135 @@
+"""Barreira reutilizável dos testes de publicação e de seus processos filhos.
+
+Não importa a aplicação nem cria banco. Deve ser instalada antes de qualquer
+import operacional. Nenhuma credencial ou perfil de navegador é necessário.
+"""
+import contextlib
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import types
+from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
+
+_SYSTEMROOT = os.environ.get("SystemRoot")
+
+
+def resposta_ml_publicacao_legada(url, **kwargs):
+    """Fronteira HTTP das suítes unitárias antigas; nenhum dado de produção."""
+    partes = urlsplit(url)
+    if (partes.hostname != "api.mercadolibre.com"
+            or kwargs.get("headers", {}).get("Authorization") != "Bearer token-ml-unitario"):
+        raise AssertionError("HTTP inesperado fora do fixture Mercado Livre")
+    caminho = partes.path
+    if caminho == "/users/me":
+        dados = {"id": 100, "nickname": "conta-unitaria"}
+    elif caminho == "/products/MLB123/items":
+        dados = {"results": [dict(item_id=f"MLB{456+n}", seller_id=100+n,
+            price=100.0+20*n, original_price=200.0, currency_id="BRL",
+            official_store_id=1, shipping={"free_shipping": True}) for n in range(6)]}
+    elif caminho.startswith("/items/MLB"):
+        numero = int(caminho.removeprefix("/items/MLB")) - 456
+        if numero not in range(6):
+            raise AssertionError("Item fora do fixture unitário")
+        dados = dict(id=f"MLB{456+numero}", catalog_product_id="MLB123", seller_id=100+numero,
+                     price=100.0+20*numero, currency_id="BRL", status="active",
+                     available_quantity=5, variations=[])
+    else:
+        raise AssertionError("Endpoint fora do fixture unitário")
+    return types.SimpleNamespace(status_code=200, json=lambda: dados)
+
+
+def instalar_barreira(pasta, *, permitir_filhos=False):
+    raiz = Path(pasta).resolve()
+    pilha = contextlib.ExitStack()
+    ativa = [True]
+    controlado = [False]
+    conectar = sqlite3.connect
+    criar_processo = subprocess.Popen
+
+    def exigir_temporario(valor):
+        valor = os.fsdecode(valor)
+        if valor.startswith("file:"):
+            valor = unquote(urlsplit(valor).path)
+            if os.name == "nt" and valor.startswith("/"):
+                valor = valor[1:]
+        caminho = Path(valor).resolve()
+        if not caminho.is_relative_to(raiz):
+            raise AssertionError(f"SQLite fora do teste temporário: {caminho}")
+        return caminho
+
+    def negar(*args, **kwargs):
+        raise AssertionError("Integração externa proibida no teste isolado")
+
+    def autorizar(acao, arg1, arg2, banco, origem):
+        if acao == sqlite3.SQLITE_ATTACH:
+            exigir_temporario(arg1)
+        return sqlite3.SQLITE_OK
+
+    def conectar_isolado(database, *args, **kwargs):
+        exigir_temporario(database)
+        con = conectar(database, *args, **kwargs)
+        con.set_authorizer(autorizar)
+        return con
+
+    def auditar(evento, args):
+        if not ativa[0]:
+            return
+        if evento == "sqlite3.connect":
+            exigir_temporario(args[0])
+        if evento in {"open", "os.listdir", "os.scandir"} and isinstance(args[0], (str, bytes, os.PathLike)):
+            caminho = Path(os.fsdecode(args[0]))
+            texto = caminho.as_posix().lower()
+            if (caminho.name.lower() == ".env"
+                    or texto.endswith("/data/promocoes.db")
+                    or "/data/edge_afiliado" in texto
+                    or "/data/edge_whatsapp" in texto
+                    or "microsoft/edge/user data" in texto
+                    or "google/chrome/user data" in texto):
+                raise AssertionError("Arquivo operacional ou sessão real proibidos no teste")
+        if evento in {"socket.connect", "socket.getaddrinfo", "os.system", "os.exec", "os.spawn"}:
+            negar()
+        if evento == "subprocess.Popen" and not controlado[0]:
+            negar()
+
+    def processo_isolado(args, *pos, **kw):
+        if (not permitir_filhos or not isinstance(args, (tuple, list))
+                or len(args) < 4 or Path(args[0]).resolve() != Path(sys.executable).resolve()
+                or list(args[1:3]) != ["-B", "-c"] or kw.get("shell")):
+            negar()
+        ambiente = dict(kw.get("env", os.environ))
+        exigir_temporario(ambiente.get("BOT_PROMOCOES_CAMINHO_BANCO", ""))
+        # Winsock/asyncio no Windows precisam desta variável de sistema; não
+        # herdar credenciais, PATH, tokens ou o restante do ambiente real.
+        if _SYSTEMROOT:
+            ambiente.setdefault("SystemRoot", _SYSTEMROOT)
+        ambiente.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+        kw["env"] = ambiente
+        kw.setdefault("cwd", str(raiz))
+        testes = str(Path(__file__).resolve().parent)
+        bootstrap = (f"import sys; sys.path.insert(0, {testes!r}); "
+                     "from suporte_publicacao_isolada import instalar_barreira; "
+                     f"_barreira = instalar_barreira({str(raiz)!r})\n")
+        comando = [*args[:3], bootstrap + args[3], *args[4:]]
+        controlado[0] = True
+        try:
+            return criar_processo(comando, *pos, **kw)
+        finally:
+            controlado[0] = False
+
+    sys.addaudithook(auditar)
+    pilha.callback(lambda: ativa.__setitem__(0, False))
+    pilha.enter_context(patch.dict(os.environ, {
+        "MERCADO_LIVRE_EDGE_AFILIADO_PROFILE": str(raiz / "perfil-afiliado-falso"),
+        "WHATSAPP_EDGE_PROFILE": str(raiz / "perfil-whatsapp-falso"),
+    }))
+    pilha.enter_context(patch("sqlite3.connect", side_effect=conectar_isolado))
+    pilha.enter_context(patch("socket.create_connection", side_effect=negar))
+    pilha.enter_context(patch.object(socket.socket, "connect", negar))
+    pilha.enter_context(patch.object(socket.socket, "connect_ex", negar))
+    pilha.enter_context(patch("webbrowser.open", side_effect=negar))
+    pilha.enter_context(patch("subprocess.Popen", side_effect=processo_isolado))
+    return pilha

@@ -571,7 +571,7 @@ def processar_item(
                 llm_funcionou,
 
             "provedor":
-                PROVEDOR_COPY_PADRAO,
+                titulo_meta["titulo_ia_provedor"] or "python_fallback",
 
             "cupons":
                 quantidade_cupons,

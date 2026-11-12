@@ -15,6 +15,7 @@ from fila_publicacao import (
     data_operacional_atual
 )
 from llm_router import analisar_produto_llm
+from revalidar_oferta import filtrar_ofertas_catalogo
 
 
 load_dotenv()
@@ -1295,10 +1296,10 @@ def buscar_ofertas(
     except ValueError:
         return []
 
-    return dados.get(
+    return filtrar_ofertas_catalogo(dados.get(
         "results",
         []
-    )
+    ))
 
 
 # ============================================================

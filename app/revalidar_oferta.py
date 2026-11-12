@@ -1,4 +1,6 @@
 import os
+import math
+import re
 import sqlite3
 from pathlib import Path
 
@@ -7,6 +9,7 @@ from dotenv import load_dotenv
 
 from renovar_token import garantir_token_valido
 from caminhos import resolver_caminho_banco
+from seguranca_publicacao import garantir_seguranca_operacional
 
 
 # ============================================================
@@ -42,41 +45,8 @@ TOLERANCIA_PRECO = 0.01
 # ============================================================
 
 def garantir_colunas():
-    conexao = sqlite3.connect(
-        CAMINHO_BANCO,
-        timeout=10
-    )
-
-    cursor = conexao.cursor()
-
-    cursor.execute("""
-        PRAGMA table_info(fila_publicacao)
-    """)
-
-    colunas = {
-        linha[1]
-        for linha in cursor.fetchall()
-    }
-
-    if "oferta_valida" not in colunas:
-        cursor.execute("""
-            ALTER TABLE fila_publicacao
-            ADD COLUMN oferta_valida INTEGER DEFAULT 0
-        """)
-
-    if "oferta_revalidada_em" not in colunas:
-        cursor.execute("""
-            ALTER TABLE fila_publicacao
-            ADD COLUMN oferta_revalidada_em DATETIME
-        """)
-
-    conexao.commit()
-    conexao.close()
-
-
-# ============================================================
-# BUSCAR PROMOÇÃO
-# ============================================================
+    # A migração explícita instala o esquema. Revalidação não executa DDL.
+    garantir_seguranca_operacional()
 
 def buscar_promocao(
     fila_id
@@ -216,6 +186,49 @@ def consultar_ofertas(
 # DEAL SCORE
 # ============================================================
 
+def filtrar_ofertas_catalogo(ofertas):
+    """Perfil mínimo verificável da resposta /products/{id}/items.
+
+    Não escolhe variação nem inventa disponibilidade ou reputação. Os detalhes
+    do item selecionado ainda precisam ser consultados antes do afiliado/envio.
+    """
+    if not isinstance(ofertas, list):
+        return []
+    def preco_valido(valor):
+        return type(valor) in (int, float) and math.isfinite(valor) and valor > 0
+    return [o for o in ofertas if isinstance(o, dict)
+            and isinstance(o.get("item_id"), str) and re.fullmatch(r"MLB\d+", o["item_id"])
+            and type(o.get("seller_id")) is int and o["seller_id"] > 0
+            and o.get("currency_id") == "BRL" and preco_valido(o.get("price"))
+            and (o.get("original_price") is None or preco_valido(o["original_price"]))]
+
+
+def validar_item_catalogo(product_id, item_id, oferta):
+    """Confere identidade, preço, vendedor e perfil sem variação ambígua."""
+    try:
+        resposta = httpx.get(f"{BASE_URL}/items/{item_id}", headers={
+            "Authorization": f"Bearer {os.getenv('MERCADO_LIVRE_ACCESS_TOKEN', '')}"
+        }, timeout=HTTP_TIMEOUT)
+        if resposta.status_code != 200:
+            return False, "Não foi possível confirmar os detalhes do item."
+        item = resposta.json()
+    except (httpx.TimeoutException, httpx.RequestError, ValueError):
+        return False, "Consulta dos detalhes do item inconclusiva."
+    if not isinstance(item, dict) or item.get("id") != item_id or item.get("catalog_product_id") != product_id:
+        return False, "Produto ou Item ID dos detalhes diverge da oferta selecionada."
+    if item.get("status") != "active" or type(item.get("available_quantity")) is not int or item["available_quantity"] <= 0:
+        return False, "Item não está comprovadamente disponível para envio da oferta."
+    if type(item.get("seller_id")) is not int or item["seller_id"] != oferta.get("seller_id"):
+        return False, "Vendedor dos detalhes diverge da oferta selecionada."
+    if item.get("variations") != []:
+        return False, "Variação ausente ou ambígua: seleção exata não demonstrada; revisão manual necessária."
+    if (type(item.get("price")) not in (int, float) or not math.isfinite(item["price"])
+            or item["price"] <= 0 or item.get("currency_id") != "BRL"
+            or abs(item["price"] - oferta["price"]) >= TOLERANCIA_PRECO):
+        return False, "Preço ou moeda dos detalhes diverge da oferta selecionada."
+    return True, "Item, vendedor, preço e ausência de variação confirmados."
+
+
 def calcular_ranking_ofertas(
     ofertas
 ):
@@ -227,13 +240,7 @@ def calcular_ranking_ofertas(
     das ofertas atuais do catálogo.
     """
 
-    ofertas_validas = [
-        oferta
-        for oferta in ofertas
-        if oferta.get(
-            "price"
-        ) is not None
-    ]
+    ofertas_validas = filtrar_ofertas_catalogo(ofertas)
 
     if not ofertas_validas:
         return []
@@ -446,80 +453,30 @@ def encontrar_item_ranking(
 # MARCAR REVALIDAÇÃO
 # ============================================================
 
-def marcar_oferta_valida(
-    fila_id
-):
-    """
-    Apenas marca como válida.
-
-    NÃO altera:
-    - preço;
-    - Deal Score;
-    - confiança;
-    - Opportunity Score.
-    """
-
-    conexao = sqlite3.connect(
-        CAMINHO_BANCO,
-        timeout=10
-    )
-
-    cursor = conexao.cursor()
-
-    cursor.execute("""
-        UPDATE fila_publicacao
-
-        SET
-            oferta_valida = 1,
-            oferta_revalidada_em =
-                CURRENT_TIMESTAMP
-
-        WHERE id = ?
-    """, (
-        fila_id,
-    ))
-
-    conexao.commit()
-    conexao.close()
+def marcar_oferta_valida(fila_id):
+    """Atualiza só a validade; preserva preço e scores históricos."""
+    _marcar_oferta(fila_id, 1)
 
 
-def marcar_oferta_invalida(
-    fila_id
-):
-    """
-    Marca a oferta como inválida.
-
-    Os dados comerciais antigos são preservados
-    até o radar recalcular a oportunidade inteira.
-    """
-
-    conexao = sqlite3.connect(
-        CAMINHO_BANCO,
-        timeout=10
-    )
-
-    cursor = conexao.cursor()
-
-    cursor.execute("""
-        UPDATE fila_publicacao
-
-        SET
-            oferta_valida = 0,
-            oferta_revalidada_em =
-                CURRENT_TIMESTAMP
-
-        WHERE id = ?
-    """, (
-        fila_id,
-    ))
-
-    conexao.commit()
-    conexao.close()
+def marcar_oferta_invalida(fila_id):
+    """Invalida sem substituir os dados comerciais antigos."""
+    _marcar_oferta(fila_id, 0)
 
 
-# ============================================================
-# REVALIDAR FILA
-# ============================================================
+def _marcar_oferta(fila_id, valida):
+    conexao = sqlite3.connect(CAMINHO_BANCO, timeout=10)
+    try:
+        conexao.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
+        conexao.execute("""UPDATE fila_publicacao
+            SET oferta_valida=?, oferta_revalidada_em=CURRENT_TIMESTAMP
+            WHERE id=?""", (valida, fila_id))
+        conexao.commit()
+    except BaseException:
+        conexao.rollback()
+        raise
+    finally:
+        conexao.close()
 
 def revalidar_fila(
     fila_id
@@ -658,6 +615,11 @@ def revalidar_fila(
         )
         or {}
     )
+
+    item_valido, motivo_item = validar_item_catalogo(product_id, item_id, oferta_salva_atual)
+    if not item_valido:
+        marcar_oferta_invalida(id_fila)
+        return {"sucesso": False, "oferta_valida": False, "motivo": motivo_item}
 
     melhor_item_id = (
         melhor_oferta.get(

@@ -10,6 +10,9 @@ from caminhos import (
     exigir_banco_existente,
     resolver_caminho_banco,
 )
+from contratos_sqlite import validar_contratos_publicacao
+from expressoes_sqlite import validar_expressoes_esquema
+from triggers_publicacao import validar_triggers_publicacao
 
 CAMINHO_BANCO = resolver_caminho_banco()
 
@@ -61,6 +64,7 @@ def criar_tabela_fila():
     )
 
     try:
+        conexao.execute("SAVEPOINT bot_contrato_fila")
         cursor = conexao.cursor()
         tabela = cursor.execute("""
             SELECT 1
@@ -72,6 +76,9 @@ def criar_tabela_fila():
         if tabela:
             try:
                 validar_contrato_fila(cursor)
+                validar_expressoes_esquema(cursor)
+                validar_contratos_publicacao(cursor, tabelas=("fila_publicacao",))
+                validar_triggers_publicacao(cursor, exigir_todos=True, tabelas_gravadas=("fila_publicacao",))
             except ValueError as erro:
                 raise RuntimeError(f"Estrutura da fila incompatível: {erro}") from erro
         if not tabela or not _indice_fila_item_data_valido(cursor):
@@ -196,6 +203,17 @@ def salvar_candidato_fila(
 
     try:
         cursor = conexao.cursor()
+
+        cursor.execute("BEGIN IMMEDIATE")
+        try:
+            validar_expressoes_esquema(cursor)
+            validar_contrato_fila(cursor)
+            validar_contratos_publicacao(cursor, tabelas=("fila_publicacao",))
+            validar_triggers_publicacao(cursor, exigir_todos=True, tabelas_gravadas=("fila_publicacao",))
+            if not _indice_fila_item_data_valido(cursor):
+                raise ValueError("UNIQUE(item_id, data_operacional) incompatível.")
+        except ValueError as erro:
+            raise RuntimeError(f"Estrutura da fila incompatível: {erro}") from erro
 
         # O índice único é a autoridade de concorrência. A cláusula de
         # conflito explicita preserva erros de integridade que não são a

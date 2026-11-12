@@ -283,11 +283,7 @@ class MigracaoIsolamentoTest(unittest.TestCase):
         ):
             with self.subTest(collation=collation):
                 caminho = self.f.criar_legado(self.f.pasta / f"insercao-{collation}.db", indice=indice, collation_item=collation)
-                with contextlib.closing(sqlite3.connect(caminho)) as conexao:
-                    for nome, tipo in {"fonte": "TEXT", "categoria": "TEXT", "termo": "TEXT", "product_id": "TEXT",
-                                       "preco": "REAL", "trend_score": "REAL", "deal_score": "REAL", "confianca": "REAL",
-                                       "opportunity_score": "REAL", "origem_oportunidade": "TEXT", "carryover_de_id": "INTEGER"}.items():
-                        conexao.execute(f"ALTER TABLE fila_publicacao ADD COLUMN {nome} {tipo}")
+                # O fixture compartilhado já inclui as colunas operacionais.
                 self.assertEqual(self.f.executar_cli(caminho, backup=f"insercao-antes-{collation}.db"), 0)
                 self.f.fila.CAMINHO_BANCO = caminho
                 self.assertEqual(self.f.fila.candidato_ja_existe("mlb123", data_operacional="2026-11-10"), existe)

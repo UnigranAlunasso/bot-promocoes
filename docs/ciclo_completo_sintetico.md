@@ -1,0 +1,96 @@
+# Ciclo completo sintético
+
+`tests/test_ciclo_completo.py` exercita o fluxo existente, sem chamar o bot
+operacional. Não há um publicador alternativo nem uma autorização de teste
+adicionada ao código de produção.
+
+| Etapa | Código de produção exercitado |
+| --- | --- |
+| Tendência recebida | `banco.criar_banco`, filtros incremental/comercial e `classificar_categorias` |
+| Coleta de produto e ofertas | `radar_mercadolivrre.executar_radar`, descoberta de categorias, detalhes, ofertas e compatibilidade do termo |
+| Seleção e deduplicação | Ranking, `oportunidade_aprovada`, `montar_ranking_final`, `fila_publicacao.salvar_candidato_fila` |
+| Conferência comercial | `revalidar_oferta.revalidar_fila`, ranking e `validar_item_catalogo` |
+| Afiliado | `afiliado.salvar_link_afiliado`, validação da resposta do gerador, confirmação SALVAR e revalidação final |
+| Mensagem | `processar_prontos.processar_item`, `gerar_promocao.gerar_texto`, roteador real Gemini/Groq, validação contextual, fallback e persistência |
+| Aprovação e reserva | `seguranca_publicacao._solicitar_confirmacao_humana`, hash do contexto e `reservar_publicacao` |
+| Envio e confirmação | `publicador_telegram.publicar`, revalidação posterior à aprovação, início do envio, adaptador Telegram, confirmação atômica e `desempenho.registrar_publicacao` |
+
+As respostas HTTP de Mercado Livre e Telegram, o SDK Gemini e o HTTP da Groq
+são falsos. O método de requisição ao gerador Edge é substituído antes de
+qualquer acesso ao navegador. O teste não substitui filtros, ranking, roteador,
+validador do afiliado, autorizador, reserva ou confirmação. Falhas de persistência
+são injetadas exclusivamente para testar o rollback.
+
+Os IDs, a etiqueta de afiliado, os tokens, o destino e a resposta do gerador
+são exclusivamente sintéticos. A prova passa pelo validador real e só existe
+no SQLite temporário. Isso não comprova afiliação ou redirecionamento reais e
+não autoriza reutilizar esses registros em produção.
+
+O ambiente é limpo antes dos imports. A barreira compartilhada restringe SQLite
+à pasta temporária, impede ATTACH externo, rede, navegador, leitura de `.env`
+e perfis operacionais. Nos testes integrados, subprocessos são proibidos. As
+suítes antigas que precisam de processos usam o bootstrap protegido já testado.
+`dotenv` é falso e tentativas de gravar configuração são erros.
+
+As flags de publicação ficam ativas apenas nesse ambiente efêmero para
+exercitar a máquina de estados real. O status `publicado` nos bancos de teste
+representa aceitação pelo transporte falso, não uma publicação em canal real.
+
+## Aprovação humana
+
+A entrada simulada confere item, mensagem e estado e registra em memória um
+operador fictício. A CLI real apresenta os dados, lê a resposta e vincula a
+confirmação ao hash de item/canal/destino/mensagem. Nenhum teste substitui essa
+função por aprovação incondicional. Mensagem alterada após a resposta, ausência
+de terminal e rejeição não produzem autorização de envio.
+
+A CLI atual não autentica individualmente o operador. O nome fictício do teste
+não cria essa capacidade. Aprovação remota autenticada continua pendente.
+
+## Resultados de falha
+
+| Situação | Estado/resultado esperado |
+| --- | --- |
+| Aprovação ausente/rejeitada ou mensagem modificada | Sem reserva e sem tentativa Telegram |
+| Preço alterado ou item indisponível após aprovação | Reserva cancelada sem envio; nenhuma tentativa Telegram |
+| Falha do provedor de IA | Fallback Python, sem inventar preço, desconto ou produto |
+| Falha de conexão na tentativa Telegram | Sem sucesso declarado; política conservadora mantém `incerta`, mesmo que o mock saiba que nada foi aceito |
+| Timeout após possível aceitação | `incerta`, sem confirmação ou métricas novas e sem reenvio automático |
+| Resposta sem `message_id` válido | Não é recibo de sucesso; mantém `incerta` sem confirmar |
+| Erro após INSERT do histórico, antes do commit | Rollback da confirmação e `incerta`; registros anteriores preservados em DELETE e WAL |
+| Reinício após aceitação e antes da confirmação | `enviando` persiste; reconciliação explícita converte para `incerta` sem reenviar |
+| Repetição ou concorrência | Uma confirmação e exatamente uma tentativa autorizada |
+| Trigger introduzido durante consulta comercial ou IA | Gravação bloqueada na transação; históricos anteriores preservados |
+
+A integração não transforma uma tentativa HTTP em prova de não envio. A
+distinção comprovada antes do transporte permite `cancelada_sem_envio`; depois
+de uma tentativa inconclusiva, continua necessária reconciliação humana.
+
+## Execução isolada no Windows
+
+Somente o ciclo integrado:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_ciclo_completo.py -b -v
+```
+
+Regressões aprovadas e ciclo, sem descobrir os scripts operacionais/manuais:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B -c "import sys, unittest; loader=unittest.TestLoader(); suite=unittest.TestSuite(loader.discover('tests', pattern=p) for p in ('test_migracao*.py', 'test_barreira_publicacao.py', 'test_publicacao*.py', 'test_ciclo_completo.py')); result=unittest.TextTestRunner(verbosity=1, buffer=True).run(suite); sys.exit(not result.wasSuccessful())"
+```
+
+## Limites para homologação
+
+O perfil de item reconhecido exige BRL, preço positivo finito, identidade de
+produto/item/vendedor consistente, status ativo, estoque comprovado e nenhuma
+variação não selecionada. Vendedor verificado aqui significa identidade, não
+análise de reputação. Perfis de variação desconhecidos são bloqueados para
+revisão, sem adivinhar a escolha do comprador.
+
+Ainda precisam de homologação os formatos/permissões reais do Mercado Livre,
+o gerador de afiliados Edge/CDP, o SDK e os provedores reais, a autorização do
+canal Telegram e seus resultados reais. WhatsApp e Linux não foram homologados.
+O banco operacional não foi inspecionado nem migrado. Permanece a impossibilidade
+de uma única transação entre a API externa e SQLite; commits de resultado incerto
+ou alterações de esquema exigem tratamento conservador e revisão manual.

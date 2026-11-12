@@ -4,6 +4,7 @@ import re
 import secrets
 import sqlite3
 import sys
+from contextlib import ExitStack
 from urllib.parse import (
     parse_qs,
     unquote,
@@ -24,6 +25,11 @@ from caminhos import (
     resolver_caminho_banco,
     validar_conexao_banco,
 )
+
+from triggers_publicacao import TRIGGERS_PUBLICACAO, TABELAS_ESCRITAS_PUBLICACAO, validar_triggers_publicacao
+from checks_publicacao import validar_checks_controle
+from expressoes_sqlite import snapshot_validacao, validar_expressoes_esquema, verificar_integridade_segura
+from contratos_sqlite import validar_contratos_publicacao, validar_tabela_publicacao
 
 
 load_dotenv()
@@ -170,12 +176,109 @@ def _tabela_existe(cursor, nome):
     return cursor.fetchone() is not None
 
 
+def _tabela_referencial_existe(cursor, nome):
+    """Só considera ausência quando o catálogo confirma que não há objeto."""
+    resultado = cursor.execute("""
+        SELECT type FROM main.sqlite_master WHERE name = ? COLLATE NOCASE
+    """, (nome,))
+    if not resultado.description or resultado.description[0][0] != "type":
+        raise ValueError(f"Metadados do catálogo não reconhecidos para {nome}.")
+    objetos = resultado.fetchall()
+    if any(len(r) != 1 or not isinstance(r[0], str) for r in objetos):
+        raise ValueError(f"Metadados do catálogo não reconhecidos para {nome}.")
+    if not objetos:
+        return False
+    tipos = [r[0] for r in objetos]
+    # Triggers têm namespace próprio e podem coexistir com uma tabela homônima.
+    if tipos.count("table") != 1 or any(t not in {"table", "trigger"} for t in tipos):
+        raise ValueError(f"Objeto incompatível em {nome}: tipo(s) {', '.join(tipos)}; exige tabela comum.")
+
+    resultado = cursor.execute("PRAGMA main.table_list")
+    if not resultado.description or [r[0] for r in resultado.description[:3]] != ["schema", "name", "type"]:
+        raise ValueError(f"Metadados de table_list não reconhecidos para {nome}.")
+    linhas = resultado.fetchall()
+    if any(len(r) < 6 or any(not isinstance(v, str) for v in r[:3]) for r in linhas):
+        raise ValueError(f"Metadados de table_list não reconhecidos para {nome}.")
+    tabelas = [r for r in linhas if r[0] == "main" and identificador_sqlite(r[1]) == identificador_sqlite(nome)]
+    if len(tabelas) != 1:
+        raise ValueError(f"Metadados de table_list não confirmam a tabela {nome}.")
+    if tabelas[0][2] != "table":
+        raise ValueError(f"Objeto incompatível em {nome}: tipo {tabelas[0][2]}; exige tabela comum.")
+    return True
+
+
+def diagnosticar_integridade_referencial(cursor):
+    """Verifica FKs declaradas e vínculos obrigatórios legados, sem escrever.
+
+    Não cria FKs nem exige vínculos novos para auditoria ou carryover.
+    cupom_id já é obrigatório no contrato de cupom_aplicabilidade.
+    """
+    diagnostico = {"violacoes_foreign_keys": [], "orfaos_por_relacao": {}, "erros": []}
+    try:
+        violacoes = cursor.execute("PRAGMA main.foreign_key_check").fetchall()
+        for tabela, rowid, pai, fk_id in violacoes:
+            nome_seguro = tabela.replace('"', '""')
+            chaves = sorted(
+                (r for r in cursor.execute(f'PRAGMA main.foreign_key_list("{nome_seguro}")')
+                 if r[0] == fk_id), key=lambda r: r[1],
+            )
+            origem = ",".join(r[3] for r in chaves)
+            destino = ",".join(r[4] or "<chave primária>" for r in chaves)
+            relacao = f"{tabela}.{origem} -> {pai}.{destino}"
+            diagnostico["violacoes_foreign_keys"].append({
+                "relacao": relacao, "rowid": rowid, "fk_id": fk_id,
+            })
+            diagnostico["erros"].append(
+                f"Foreign Key violada: {relacao} (rowid={rowid}, FK={fk_id})."
+            )
+    except sqlite3.DatabaseError as erro:
+        diagnostico["erros"].append(
+            f"Não foi possível verificar as Foreign Keys declaradas: {erro}"
+        )
+
+    obrigatorias = (
+        ("controle_publicacao", "fila_id", "fila_publicacao", "id"),
+        ("desempenho_publicacao", "fila_id", "fila_publicacao", "id"),
+        ("publicacoes_enviadas", "fila_id", "fila_publicacao", "id"),
+        ("cupom_aplicabilidade", "cupom_id", "cupons", "id"),
+    )
+    existentes = {}
+    for tabela, coluna, pai, chave in obrigatorias:
+        relacao = f"{tabela}.{coluna} -> {pai}.{chave}"
+        try:
+            for nome in (tabela, pai):
+                if nome not in existentes:
+                    existentes[nome] = _tabela_referencial_existe(cursor, nome)
+            if not existentes[tabela]:
+                continue
+            if not existentes[pai]:
+                raise ValueError(f"Tabela pai ausente: {pai}.")
+            # Nomes vêm somente da lista fixa acima. Inclui referências NULL:
+            # nesses vínculos obrigatórios também não correspondem a um pai.
+            orfaos = cursor.execute(f'''
+                SELECT COUNT(*) FROM main."{tabela}" AS filha
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM main."{pai}" AS pai
+                    WHERE pai."{chave}" = filha."{coluna}"
+                )
+            ''').fetchone()[0]
+            diagnostico["orfaos_por_relacao"][relacao] = orfaos
+            if orfaos:
+                diagnostico["erros"].append(
+                    f"Referência obrigatória inválida: {relacao}: "
+                    f"{orfaos} registro(s) com referência nula ou sem correspondência."
+                )
+        except (sqlite3.DatabaseError, ValueError) as erro:
+            diagnostico["erros"].append(f"Não foi possível verificar a relação {relacao}: {erro}")
+    return diagnostico
+
+
 def _controle_tem_indice_unico(cursor):
     """Verifica a unicidade efetiva, inclusive em tabelas pré-existentes."""
 
-    esperado = ["fila_id", "canal", "destino"]
+    esperado = ["FILA_ID", "CANAL", "DESTINO"]
     indices = cursor.execute(
-        "PRAGMA index_list(controle_publicacao)"
+        "PRAGMA main.index_list(controle_publicacao)"
     ).fetchall()
     for indice in indices:
         nome_indice = indice[1]
@@ -184,9 +287,9 @@ def _controle_tem_indice_unico(cursor):
             continue
         nome_seguro = nome_indice.replace("'", "''")
         colunas = [
-            coluna[2]
+            identificador_sqlite(coluna[2]) if isinstance(coluna[2], str) else None
             for coluna in cursor.execute(
-                f"PRAGMA index_xinfo('{nome_seguro}')"
+                f"PRAGMA main.index_xinfo('{nome_seguro}')"
             )
             if coluna[5] == 1
         ]
@@ -230,44 +333,55 @@ def _colunas_fila_item_data_ausentes(cursor):
                   if identificador_sqlite(nome) not in existentes)
 
 
-def _controle_tem_esquema_esperado(cursor):
-    """Valida as colunas e CHECKs do controle existente sem alterá-lo."""
+def _colunas_controle(cursor):
+    linhas = cursor.execute("PRAGMA main.table_info(controle_publicacao)").fetchall()
+    if any(len(linha) < 6 or not isinstance(linha[1], str) for linha in linhas):
+        raise ValueError("Metadados de controle_publicacao não reconhecidos.")
+    return {identificador_sqlite(linha[1]) for linha in linhas}
 
-    colunas = {
-        linha[1]
-        for linha in cursor.execute(
-            "PRAGMA table_info(controle_publicacao)"
-        )
-    }
+
+def _validar_esquema_controle(cursor):
+    """Valida o contrato conhecido sem DDL; preserva o motivo da rejeição."""
+    colunas = _colunas_controle(cursor)
     obrigatorias = {
         "fila_id", "canal", "destino", "estado", "token_hash",
         "hash_mensagem", "confirmacao_hash", "confirmado_humanamente_em",
     }
-    if not obrigatorias.issubset(colunas):
-        return False
+    faltando = sorted(nome for nome in obrigatorias if identificador_sqlite(nome) not in colunas)
+    if faltando:
+        raise ValueError("controle_publicacao possui colunas obrigatórias ausentes: " + ", ".join(faltando))
+    validar_checks_controle(cursor)
+    validar_tabela_publicacao(cursor, "controle_publicacao", dados=False)
+    if not _controle_tem_indice_unico(cursor):
+        raise ValueError("controle_publicacao não possui UNIQUE(fila_id, canal, destino) compatível.")
 
-    definicao = cursor.execute("""
-        SELECT sql
-        FROM sqlite_master
-        WHERE type = 'table'
-          AND name = 'controle_publicacao'
-    """).fetchone()
-    if not definicao or not definicao[0]:
-        return False
 
-    sql = re.sub(r"\s+", " ", definicao[0]).lower()
-    estados = (
-        "'reservada'", "'enviando'", "'confirmada'", "'incerta'",
-        "'cancelada_sem_envio'",
-    )
-    return (
-        "check" in sql
-        and all(estado in sql for estado in estados)
-        and "token_hash is not null" in sql
-        and "token_hash is null" in sql
-        and "confirmacao_hash is not null" in sql
-        and _controle_tem_indice_unico(cursor)
-    )
+def _controle_tem_esquema_esperado(cursor):
+    """Compatibilidade com os chamadores que precisam apenas de um booleano."""
+    try:
+        _validar_esquema_controle(cursor)
+    except ValueError:
+        return False
+    return True
+
+
+def _contar_controles_inconsistentes(cursor):
+    obrigatorias = {"ESTADO", "HASH_MENSAGEM", "FILA_ID", "CANAL", "DESTINO", "TOKEN_HASH", "CONFIRMACAO_HASH"}
+    if not obrigatorias.issubset(_colunas_controle(cursor)):
+        raise ValueError("controle_publicacao não permite verificar os campos obrigatórios dos registros.")
+    return cursor.execute("""
+        SELECT COUNT(*) FROM main.controle_publicacao
+        WHERE estado IS NULL
+           OR estado NOT IN ('reservada','enviando','confirmada','incerta','cancelada_sem_envio')
+           OR hash_mensagem IS NULL OR TRIM(hash_mensagem) = ''
+           OR fila_id IS NULL
+           OR canal IS NULL OR TRIM(canal) = ''
+           OR destino IS NULL OR TRIM(destino) = ''
+           OR (estado IN ('reservada','enviando')
+               AND (token_hash IS NULL OR TRIM(token_hash) = ''
+                    OR confirmacao_hash IS NULL OR TRIM(confirmacao_hash) = ''))
+           OR (estado IN ('confirmada','incerta','cancelada_sem_envio') AND token_hash IS NOT NULL)
+    """).fetchone()[0]
 
 
 def _historico_tem_indice_unico(cursor):
@@ -450,14 +564,24 @@ def _validar_bloqueio_ativo(
     )
 
 
-def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_identidade=None):
+def aplicar_migracao_publicacao(
+    caminho_banco=None, *, conexao=None, verificar_identidade=None,
+    gerenciar_transacao=True,
+):
     """
     Aplica a migração já pré-verificada da camada de publicação.
 
     Esta função é operacional: não é chamada por validações, importações ou
     publicadores. O comando migrar_publicacao.py é seu único ponto de uso.
+
+    Por padrão inicia, valida e conclui a transação, rejeitando trabalho já
+    pendente. Com gerenciar_transacao=False, exige conexão e transação ativas:
+    o chamador assume as validações finais e o COMMIT/ROLLBACK. Uma conexão
+    fornecida nunca é fechada aqui.
     """
 
+    if not gerenciar_transacao and conexao is None:
+        raise ValueError("A transação externa exige uma conexão fornecida pelo chamador.")
     caminho = exigir_banco_existente(CAMINHO_BANCO if caminho_banco is None else caminho_banco)
     propria = conexao is None
     if propria:
@@ -466,13 +590,21 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
     transacao_iniciada = False
     try:
         validar_conexao_banco(conexao, caminho)
-        if conexao.in_transaction:
+        if gerenciar_transacao and conexao.in_transaction:
             raise RuntimeError("Conexão de migração já possui uma transação pendente.")
+        if not gerenciar_transacao and not conexao.in_transaction:
+            raise RuntimeError("A aplicação com transação externa exige uma transação ativa.")
         cursor = conexao.cursor()
-        cursor.execute("BEGIN IMMEDIATE")
-        transacao_iniciada = True
+        if gerenciar_transacao:
+            cursor.execute("BEGIN IMMEDIATE")
+            transacao_iniciada = True
         if verificar_identidade is not None:
             verificar_identidade()
+
+        try:
+            validar_expressoes_esquema(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Migração interrompida: {erro}") from erro
 
         if not _tabela_existe(
             cursor,
@@ -491,6 +623,15 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
 
         try:
             validar_contrato_fila(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Migração interrompida: {erro}") from erro
+
+        referencial = diagnosticar_integridade_referencial(cursor)
+        if referencial["erros"]:
+            raise RuntimeError("Migração interrompida: " + "; ".join(referencial["erros"]))
+
+        try:
+            validar_triggers_publicacao(cursor)
         except ValueError as erro:
             raise RuntimeError(f"Migração interrompida: {erro}") from erro
 
@@ -528,32 +669,11 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
             )
 
         if _tabela_existe(cursor, "controle_publicacao"):
-            if not _controle_tem_esquema_esperado(cursor):
-                raise RuntimeError(
-                    "Migração interrompida: controle_publicacao possui "
-                    "colunas, UNIQUE ou CHECKs incompatíveis; revise-o "
-                    "manualmente sem apagar dados históricos."
-                )
-
-            inconsistentes_controle = cursor.execute("""
-                SELECT COUNT(*)
-                FROM controle_publicacao
-                WHERE estado NOT IN (
-                    'reservada', 'enviando', 'confirmada', 'incerta',
-                    'cancelada_sem_envio'
-                )
-                   OR hash_mensagem IS NULL
-                   OR TRIM(hash_mensagem) = ''
-                   OR fila_id IS NULL
-                   OR canal IS NULL OR TRIM(canal) = ''
-                   OR destino IS NULL OR TRIM(destino) = ''
-                   OR (estado IN ('reservada', 'enviando')
-                       AND (token_hash IS NULL OR TRIM(token_hash) = ''
-                            OR confirmacao_hash IS NULL
-                            OR TRIM(confirmacao_hash) = ''))
-                   OR (estado IN ('confirmada', 'incerta', 'cancelada_sem_envio')
-                       AND token_hash IS NOT NULL)
-            """).fetchone()[0]
+            try:
+                _validar_esquema_controle(cursor)
+            except ValueError as erro:
+                raise RuntimeError(f"Migração interrompida: {erro}") from erro
+            inconsistentes_controle = _contar_controles_inconsistentes(cursor)
             if inconsistentes_controle:
                 raise RuntimeError(
                     "Migração interrompida: controle_publicacao contém "
@@ -607,6 +727,11 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
                     "Migração interrompida: publicacoes_enviadas contém "
                     "registros históricos incompletos."
                 )
+
+        try:
+            validar_contratos_publicacao(cursor, permitir_legado=True)
+        except ValueError as erro:
+            raise RuntimeError(f"Migração interrompida: {erro}") from erro
 
         # Guarda tentativas, bloqueios e eventos importantes.
         cursor.execute("""
@@ -686,7 +811,7 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
         """)
 
         colunas_desempenho = {
-            linha[1]
+            identificador_sqlite(linha[1])
             for linha in cursor.execute(
                 "PRAGMA table_info(desempenho_publicacao)"
             )
@@ -702,7 +827,7 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
             "curiosidade": "INTEGER DEFAULT 0",
         }
         for nome_coluna, tipo_coluna in colunas_metricas.items():
-            if nome_coluna not in colunas_desempenho:
+            if identificador_sqlite(nome_coluna) not in colunas_desempenho:
                 cursor.execute(
                     f"ALTER TABLE desempenho_publicacao "
                     f"ADD COLUMN {nome_coluna} {tipo_coluna}"
@@ -767,67 +892,24 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
                 "UNIQUE(item_id, data_operacional) não parcial na fila."
             )
 
-        if not _controle_tem_esquema_esperado(cursor):
-            raise RuntimeError(
-                "Migração interrompida: controle_publicacao não atende "
-                "às restrições de estados, token e confirmação humana."
-            )
+        try:
+            _validar_esquema_controle(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Migração interrompida: {erro}") from erro
 
-        cursor.execute("""
-            CREATE TRIGGER IF NOT EXISTS
-                trg_fila_item_data_obrigatorios_insert
-            BEFORE INSERT ON fila_publicacao
-            WHEN NEW.item_id IS NULL
-              OR TRIM(NEW.item_id) = ''
-              OR NEW.data_operacional IS NULL
-              OR TRIM(NEW.data_operacional) = ''
-            BEGIN
-                SELECT RAISE(ABORT, 'item_id e data_operacional são obrigatórios');
-            END
-        """)
+        for definicao in TRIGGERS_PUBLICACAO.values():
+            cursor.execute(definicao)
+        # A criação com IF NOT EXISTS não prova o contrato. Confere os quatro
+        # triggers instalados antes de qualquer preenchimento histórico.
+        try:
+            validar_triggers_publicacao(cursor, exigir_todos=True)
+        except ValueError as erro:
+            raise RuntimeError(f"Migração interrompida: {erro}") from erro
 
-        cursor.execute("""
-            CREATE TRIGGER IF NOT EXISTS
-                trg_fila_item_data_obrigatorios_update
-            BEFORE UPDATE OF item_id, data_operacional ON fila_publicacao
-            WHEN NEW.item_id IS NULL
-              OR TRIM(NEW.item_id) = ''
-              OR NEW.data_operacional IS NULL
-              OR TRIM(NEW.data_operacional) = ''
-            BEGIN
-                SELECT RAISE(ABORT, 'item_id e data_operacional são obrigatórios');
-            END
-        """)
-
-        cursor.execute("""
-            CREATE TRIGGER IF NOT EXISTS
-                trg_controle_token_obrigatorio_insert
-            BEFORE INSERT ON controle_publicacao
-            WHEN NEW.estado IN ('reservada', 'enviando')
-             AND (
-                 NEW.token_hash IS NULL
-                 OR NEW.confirmacao_hash IS NULL
-                 OR TRIM(NEW.confirmacao_hash) = ''
-             )
-            BEGIN
-                SELECT RAISE(ABORT, 'token e confirmação são obrigatórios para reserva ativa');
-            END
-        """)
-
-        cursor.execute("""
-            CREATE TRIGGER IF NOT EXISTS
-            trg_controle_token_obrigatorio_update
-        BEFORE UPDATE OF estado, token_hash, confirmacao_hash ON controle_publicacao
-            WHEN NEW.estado IN ('reservada', 'enviando')
-             AND (
-                 NEW.token_hash IS NULL
-                 OR NEW.confirmacao_hash IS NULL
-                 OR TRIM(NEW.confirmacao_hash) = ''
-             )
-            BEGIN
-                SELECT RAISE(ABORT, 'token e confirmação são obrigatórios para reserva ativa');
-            END
-        """)
+        try:
+            validar_contratos_publicacao(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Migração interrompida: {erro}") from erro
 
         cursor.execute("""
         CREATE INDEX IF NOT EXISTS
@@ -858,20 +940,6 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
                 )
 
         if tem_fila:
-            orfas = cursor.execute("""
-                SELECT COUNT(*)
-                FROM publicacoes_enviadas AS enviada
-                LEFT JOIN fila_publicacao AS fila
-                    ON fila.id = enviada.fila_id
-                WHERE fila.id IS NULL
-            """).fetchone()[0]
-
-            if orfas:
-                raise RuntimeError(
-                    "Migração da segurança interrompida: existem "
-                    f"{orfas} publicação(ões) histórica(s) sem fila."
-                )
-
             conflitos = cursor.execute("""
                 SELECT COUNT(*)
                 FROM publicacoes_enviadas AS enviada
@@ -928,13 +996,33 @@ def aplicar_migracao_publicacao(caminho_banco=None, *, conexao=None, verificar_i
                 ON CONFLICT(fila_id, canal, destino) DO NOTHING
             """)
 
+        referencial = diagnosticar_integridade_referencial(cursor)
+        if referencial["erros"]:
+            raise RuntimeError("Migração interrompida: " + "; ".join(referencial["erros"]))
+
+        try:
+            validar_triggers_publicacao(cursor, exigir_todos=True)
+        except ValueError as erro:
+            raise RuntimeError(f"Migração interrompida: {erro}") from erro
+
+        if gerenciar_transacao:
+            garantir_tabelas_seguranca(caminho, conexao=conexao)
+            posterior = pre_verificar_migracao_publicacao(caminho, conexao=conexao)
+            if (
+                posterior["erros"] or posterior["estado_indice_fila"] != "valido"
+                or posterior["caminho_banco"] != str(caminho)
+            ):
+                raise RuntimeError("Verificação posterior não confirmou o esquema completo e o índice do banco solicitado.")
+
         if verificar_identidade is not None:
             verificar_identidade()
-        conexao.commit()
+        if gerenciar_transacao:
+            # COMMIT SQL também conclui BEGIN explícito com autocommit=True.
+            conexao.execute("COMMIT")
 
-    except Exception:
-        if transacao_iniciada:
-            conexao.rollback()
+    except BaseException:
+        if transacao_iniciada and conexao.in_transaction:
+            conexao.execute("ROLLBACK")
         raise
 
     finally:
@@ -958,18 +1046,19 @@ def pre_verificar_migracao_publicacao(
             uri=True,
         )
 
+    contextos = ExitStack()
     try:
         validar_conexao_banco(conexao, caminho)
+        contextos.enter_context(snapshot_validacao(conexao))
         cursor = conexao.cursor()
         diagnostico = {
             "caminho_banco": str(caminho),
-            "integridade": cursor.execute(
-                "PRAGMA integrity_check"
-            ).fetchone()[0],
+            "integridade": None,
             "erros": [],
             "duplicidades_fila": 0,
             "nulos_fila": 0,
             "referencias_orfas": 0,
+            "integridade_referencial": None,
             "duplicidades_controle": 0,
             "controles_inconsistentes": 0,
             "historicos_inconsistentes": 0,
@@ -981,6 +1070,34 @@ def pre_verificar_migracao_publicacao(
             "erro_contrato_fila": None,
             "esquema_controle_incompativel": False,
         }
+
+        # integrity_check pode avaliar CHECKs. Primeiro reconhece o contrato,
+        # sem executar expressões desconhecidas nem depender dos dados atuais.
+        tem_controle = _tabela_existe(cursor, "controle_publicacao")
+        if tem_controle:
+            try:
+                _validar_esquema_controle(cursor)
+            except ValueError as erro:
+                diagnostico["esquema_controle_incompativel"] = True
+                diagnostico["erros"].append(str(erro))
+        try:
+            validar_expressoes_esquema(cursor)
+        except ValueError as erro:
+            diagnostico["erros"].append(str(erro))
+            # Preenche apenas metadados, sem consultas aos registros do esquema
+            # rejeitado. Mantém o contrato diagnóstico do índice da fila.
+            estado = _estado_indice_fila_item_data(cursor)
+            diagnostico["estado_indice_fila"] = estado
+            diagnostico["indice_fila_ausente"] = estado == "ausente"
+            diagnostico["indice_fila_invalido"] = estado == "incompativel"
+            return diagnostico
+        erro_contrato = None
+        try:
+            validar_contratos_publicacao(cursor, permitir_legado=True, dados=False)
+        except ValueError as erro:
+            erro_contrato = str(erro)
+        if not diagnostico["esquema_controle_incompativel"] and erro_contrato is None:
+            diagnostico["integridade"] = verificar_integridade_segura(conexao)
 
         if not _tabela_existe(
             cursor,
@@ -1005,6 +1122,22 @@ def pre_verificar_migracao_publicacao(
             diagnostico["erro_contrato_fila"] = str(erro)
             diagnostico["erros"].append(str(erro))
             return diagnostico
+
+        referencial = diagnosticar_integridade_referencial(cursor)
+        diagnostico["integridade_referencial"] = referencial
+        diagnostico["erros"].extend(referencial["erros"])
+        # Mantém o significado histórico deste campo para os consumidores.
+        diagnostico["referencias_orfas"] = referencial["orfaos_por_relacao"].get(
+            "publicacoes_enviadas.fila_id -> fila_publicacao.id", 0,
+        )
+
+        # Um erro referencial já bloqueia a aplicação; preserva seu diagnóstico
+        # sem acrescentar erros derivados de objetos incompatíveis no catálogo.
+        if not referencial["erros"]:
+            try:
+                validar_triggers_publicacao(cursor)
+            except ValueError as erro:
+                diagnostico["erros"].append(str(erro))
 
         estado_indice = _estado_indice_fila_item_data(cursor)
         diagnostico["estado_indice_fila"] = estado_indice
@@ -1058,13 +1191,6 @@ def pre_verificar_migracao_publicacao(
                     diagnostico["erros"].append(
                         "publicacoes_enviadas não possui UNIQUE(fila_id, canal, destino)."
                     )
-                diagnostico["referencias_orfas"] = cursor.execute("""
-                    SELECT COUNT(*)
-                    FROM publicacoes_enviadas AS enviada
-                    LEFT JOIN fila_publicacao AS fila
-                        ON fila.id = enviada.fila_id
-                    WHERE fila.id IS NULL
-                """).fetchone()[0]
                 diagnostico["duplicidades_historico"] = cursor.execute("""
                     SELECT COUNT(*)
                     FROM (
@@ -1083,14 +1209,11 @@ def pre_verificar_migracao_publicacao(
                        OR hash_mensagem IS NULL OR TRIM(hash_mensagem) = ''
                 """).fetchone()[0]
 
-        if _tabela_existe(cursor, "controle_publicacao"):
-            if not _controle_tem_esquema_esperado(cursor):
-                diagnostico["esquema_controle_incompativel"] = True
-                diagnostico["erros"].append(
-                    "controle_publicacao possui colunas, UNIQUE ou CHECKs "
-                    "incompatíveis."
-                )
-            else:
+        if tem_controle:
+            try:
+                # Conta dados inválidos mesmo quando o esquema foi rejeitado,
+                # incluindo SQL NULL em estado (NOT IN sozinho não o detecta).
+                diagnostico["controles_inconsistentes"] = _contar_controles_inconsistentes(cursor)
                 diagnostico["duplicidades_controle"] = cursor.execute("""
                     SELECT COUNT(*)
                     FROM (
@@ -1100,27 +1223,10 @@ def pre_verificar_migracao_publicacao(
                         HAVING COUNT(*) > 1
                     )
                 """).fetchone()[0]
-                diagnostico["controles_inconsistentes"] = cursor.execute("""
-                    SELECT COUNT(*)
-                    FROM controle_publicacao
-                    WHERE estado NOT IN (
-                        'reservada', 'enviando', 'confirmada', 'incerta',
-                        'cancelada_sem_envio'
-                    )
-                       OR hash_mensagem IS NULL
-                       OR TRIM(hash_mensagem) = ''
-                       OR fila_id IS NULL
-                       OR canal IS NULL OR TRIM(canal) = ''
-                       OR destino IS NULL OR TRIM(destino) = ''
-                       OR (estado IN ('reservada', 'enviando')
-                           AND (token_hash IS NULL OR TRIM(token_hash) = ''
-                                OR confirmacao_hash IS NULL
-                                OR TRIM(confirmacao_hash) = ''))
-                       OR (estado IN ('confirmada', 'incerta', 'cancelada_sem_envio')
-                           AND token_hash IS NOT NULL)
-                """).fetchone()[0]
+            except ValueError as erro:
+                diagnostico["erros"].append(str(erro))
 
-        if diagnostico["integridade"] != "ok":
+        if diagnostico["integridade"] is not None and diagnostico["integridade"] != "ok":
             diagnostico["erros"].append(
                 "integrity_check do SQLite falhou."
             )
@@ -1133,11 +1239,6 @@ def pre_verificar_migracao_publicacao(
         if diagnostico["nulos_fila"]:
             diagnostico["erros"].append(
                 "Há item_id/data_operacional nulos ou vazios."
-            )
-
-        if diagnostico["referencias_orfas"]:
-            diagnostico["erros"].append(
-                "Há publicações históricas sem fila correspondente."
             )
 
         if diagnostico["duplicidades_controle"]:
@@ -1160,14 +1261,25 @@ def pre_verificar_migracao_publicacao(
                 "Há duplicidades históricas em publicacoes_enviadas."
             )
 
+        if not diagnostico["erros"]:
+            if erro_contrato is not None:
+                diagnostico["erros"].append(erro_contrato)
+            else:
+                try:
+                    validar_contratos_publicacao(cursor, permitir_legado=True)
+                except ValueError as erro:
+                    diagnostico["erros"].append(str(erro))
         return diagnostico
 
     finally:
-        if propria:
-            conexao.close()
+        try:
+            contextos.close()
+        finally:
+            if propria:
+                conexao.close()
 
 
-def garantir_tabelas_seguranca(caminho_banco=None, *, conexao=None):
+def garantir_tabelas_seguranca(caminho_banco=None, *, conexao=None, tabelas_gravadas=("controle_publicacao",)):
     """Exige estrutura já migrada; nunca executa DDL ou migração."""
 
     caminho = exigir_banco_existente(
@@ -1180,9 +1292,15 @@ def garantir_tabelas_seguranca(caminho_banco=None, *, conexao=None):
             uri=True,
         )
 
+    contextos = ExitStack()
     try:
         validar_conexao_banco(conexao, caminho)
+        contextos.enter_context(snapshot_validacao(conexao))
         cursor = conexao.cursor()
+        try:
+            validar_expressoes_esquema(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Expressões SQLite incompatíveis: {erro}") from erro
         obrigatorias = {
             "fila_publicacao",
             "auditoria_publicacao",
@@ -1211,6 +1329,11 @@ def garantir_tabelas_seguranca(caminho_banco=None, *, conexao=None):
             )
 
         try:
+            validar_triggers_publicacao(cursor, exigir_todos=True, tabelas_gravadas=tabelas_gravadas)
+        except ValueError as erro:
+            raise RuntimeError(f"Estrutura de triggers incompatível: {erro}") from erro
+
+        try:
             validar_contrato_fila(cursor)
         except ValueError as erro:
             raise RuntimeError(f"Estrutura da fila incompatível: {erro}") from erro
@@ -1223,12 +1346,13 @@ def garantir_tabelas_seguranca(caminho_banco=None, *, conexao=None):
                 "Execute migrar_publicacao.py --aplicar."
             )
 
-        if not _controle_tem_esquema_esperado(cursor):
-            raise RuntimeError(
-                "Estrutura de publicação não migrada: controle_publicacao "
-                "não possui o UNIQUE e CHECKs esperados. Execute "
-                "migrar_publicacao.py --aplicar."
-            )
+        try:
+            _validar_esquema_controle(cursor)
+            inconsistentes = _contar_controles_inconsistentes(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Estrutura de controle_publicacao incompatível: {erro}") from erro
+        if inconsistentes:
+            raise RuntimeError("controle_publicacao contém estado, tokens ou campos obrigatórios inconsistentes.")
 
         if not _historico_tem_indice_unico(cursor):
             raise RuntimeError(
@@ -1237,9 +1361,26 @@ def garantir_tabelas_seguranca(caminho_banco=None, *, conexao=None):
                 "migrar_publicacao.py --aplicar."
             )
 
+        try:
+            validar_contratos_publicacao(cursor)
+        except ValueError as erro:
+            raise RuntimeError(f"Contrato mínimo SQLite incompatível: {erro}") from erro
+
     finally:
-        if propria:
-            conexao.close()
+        try:
+            contextos.close()
+        finally:
+            if propria:
+                conexao.close()
+
+
+def garantir_seguranca_operacional(*, conexao=None):
+    """Contrato do caminho de publicação, distinto do DML da migração.
+
+    Dentro de BEGIN IMMEDIATE, usa a conexão do chamador sem confirmar ou
+    descartar sua transação. A trava SQLite impede DDL entre validação e DML.
+    """
+    garantir_tabelas_seguranca(conexao=conexao, tabelas_gravadas=TABELAS_ESCRITAS_PUBLICACAO)
 
 
 def registrar_teste_tecnico(
@@ -1250,11 +1391,13 @@ def registrar_teste_tecnico(
 ):
     """Audita teste técnico fora da fila de promoções."""
 
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
     conexao = _abrir_conexao_publicacao()
 
     try:
         cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
         cursor.execute("""
             INSERT INTO auditoria_teste_tecnico (
                 canal,
@@ -1425,12 +1568,14 @@ def registrar_auditoria(
     motivo=None,
     mensagem=None
 ):
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
 
     conexao = _abrir_conexao_publicacao()
 
     try:
         cursor = conexao.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
         _registrar_auditoria_cursor(
             cursor,
             fila_id=fila_id,
@@ -2088,7 +2233,7 @@ def estado_controle_publicacao(
     canal,
     destino,
 ):
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
 
     conexao = _abrir_conexao_publicacao()
 
@@ -2119,7 +2264,7 @@ def ja_foi_publicado(
     canal,
     destino
 ):
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
 
     conexao = _abrir_conexao_publicacao()
 
@@ -2179,7 +2324,7 @@ def quantidade_publicada_ultima_hora(
     canal,
     destino
 ):
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
 
     conexao = _abrir_conexao_publicacao()
 
@@ -2347,7 +2492,7 @@ def reservar_publicacao(
     deve ser escrito em logs, auditoria ou console.
     """
 
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
 
     contexto = _carregar_contexto_confirmacao(fila_id)
     if not contexto:
@@ -2390,6 +2535,7 @@ def reservar_publicacao(
     try:
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
 
         cursor.execute("""
             SELECT status, affiliate_url, mensagem_final
@@ -2616,12 +2762,13 @@ def iniciar_envio_publicacao(
     if not token_hash:
         return False, "Token de reserva inválido."
 
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
     conexao = _abrir_conexao_publicacao()
 
     try:
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
         cursor.execute("""
             UPDATE controle_publicacao
             SET estado = 'enviando',
@@ -2685,7 +2832,7 @@ def validar_autorizacao_envio(
     if not token_hash:
         return False, "Token de reserva inválido."
 
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
     conexao = _abrir_conexao_publicacao()
     try:
         linha = conexao.execute("""
@@ -2725,12 +2872,13 @@ def cancelar_reserva_publicacao(
     if not token_hash:
         return False, "Token de reserva inválido."
 
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
     conexao = _abrir_conexao_publicacao()
 
     try:
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
         cursor.execute("""
             UPDATE controle_publicacao
             SET estado = 'cancelada_sem_envio',
@@ -2798,12 +2946,18 @@ def marcar_publicacao_incerta(
     if not token_hash:
         return False, "Token de reserva inválido."
 
-    garantir_tabelas_seguranca()
-    conexao = _abrir_conexao_publicacao()
+    try:
+        garantir_seguranca_operacional()
+        conexao = _abrir_conexao_publicacao()
+    except (RuntimeError, sqlite3.Error) as erro:
+        # Não gravar através de um esquema inseguro após o envio externo.
+        # O estado enviando persistido continua impedindo qualquer reenvio.
+        return False, f"Reconciliação manual necessária; estado de envio preservado: {erro}"
 
     try:
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
         cursor.execute("""
             UPDATE controle_publicacao
             SET estado = 'incerta',
@@ -2843,6 +2997,10 @@ def marcar_publicacao_incerta(
         conexao.rollback()
         return False, "Não foi possível persistir o resultado incerto."
 
+    except RuntimeError as erro:
+        conexao.rollback()
+        return False, f"Reconciliação manual necessária; estado de envio preservado: {erro}"
+
     finally:
         conexao.close()
 
@@ -2871,12 +3029,16 @@ def confirmar_publicacao(
     if not token_hash:
         return False, "Token de reserva inválido."
 
-    garantir_tabelas_seguranca()
-    conexao = _abrir_conexao_publicacao()
+    try:
+        garantir_seguranca_operacional()
+        conexao = _abrir_conexao_publicacao()
+    except (RuntimeError, sqlite3.Error) as erro:
+        return False, f"Confirmação bloqueada; resultado externo requer reconciliação: {erro}"
 
     try:
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
         cursor.execute("""
             SELECT hash_mensagem
             FROM controle_publicacao
@@ -2970,6 +3132,10 @@ def confirmar_publicacao(
         conexao.rollback()
         return False, "Não foi possível persistir a confirmação do envio."
 
+    except RuntimeError as erro:
+        conexao.rollback()
+        return False, f"Confirmação bloqueada; resultado externo requer reconciliação: {erro}"
+
     except Exception:
         conexao.rollback()
         return False, "Não foi possível concluir a confirmação local do envio."
@@ -2994,7 +3160,7 @@ def reconciliar_publicacoes_interrompidas(
     except (TypeError, ValueError):
         return False, "Idade mínima inválida.", None
 
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
     modificador = f"-{idade} minutes"
     conexao = _abrir_conexao_publicacao()
 
@@ -3036,6 +3202,7 @@ def reconciliar_publicacoes_interrompidas(
             try:
                 cursor = conexao.cursor()
                 cursor.execute("BEGIN IMMEDIATE")
+                garantir_seguranca_operacional(conexao=conexao)
 
                 if estado == "reservada":
                     novo_estado = "cancelada_sem_envio"
@@ -3129,12 +3296,13 @@ def reconciliar_publicacao_incerta(
     if not isinstance(motivo, str) or len(motivo.strip()) < 10:
         return False, "A reconciliação exige um motivo humano registrado."
 
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
     conexao = _abrir_conexao_publicacao()
 
     try:
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=conexao)
         cursor.execute("""
             SELECT hash_mensagem
             FROM controle_publicacao
@@ -3438,7 +3606,7 @@ def validar_publicacao_real(
 # ============================================================
 
 def executar_teste():
-    garantir_tabelas_seguranca()
+    garantir_seguranca_operacional()
 
     print(
         "\nCAMADA DE SEGURANÇA\n"

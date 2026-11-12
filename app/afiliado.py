@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 
 from revalidar_oferta import revalidar_fila
 from caminhos import resolver_caminho_banco
+from seguranca_publicacao import garantir_seguranca_operacional
 
 
 # ============================================================
@@ -263,6 +264,8 @@ def registrar_verificacao_link(id_fila, affiliate_url, verificacao, alterar_stat
 
     try:
         cur = con.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        garantir_seguranca_operacional(conexao=con)
 
         if alterar_status:
             cur.execute(
@@ -320,6 +323,9 @@ def registrar_verificacao_link(id_fila, affiliate_url, verificacao, alterar_stat
         alteradas = cur.rowcount
         con.commit()
         return alteradas == 1
+    except BaseException:
+        con.rollback()
+        raise
     finally:
         con.close()
 
@@ -1452,6 +1458,7 @@ def validar_origem_para_gerar_link(resultado):
 # ============================================================
 
 def salvar_link_afiliado(id_fila):
+    garantir_seguranca_operacional()
     garantir_colunas_afiliado()
 
     item = buscar_item_fila(id_fila)

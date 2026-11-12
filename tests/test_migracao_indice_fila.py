@@ -17,6 +17,23 @@ INDICE_VALIDO = (
     "CREATE UNIQUE INDEX ux_fila_item_data "
     "ON fila_publicacao(item_id, data_operacional)"
 )
+CUPONS_VALIDOS = """
+CREATE TABLE cupons (
+    id INTEGER PRIMARY KEY, codigo TEXT NOT NULL, descricao TEXT,
+    tipo_desconto TEXT, valor_desconto REAL, desconto_maximo REAL,
+    valor_minimo REAL DEFAULT 0, somente_novos_usuarios INTEGER DEFAULT 0,
+    inicio DATETIME, fim DATETIME, fonte TEXT, fonte_url TEXT,
+    verificado_em DATETIME, ativo INTEGER DEFAULT 1, UNIQUE(codigo,fonte)
+);
+"""
+APLICABILIDADE_VALIDA = """
+CREATE TABLE cupom_aplicabilidade (
+    id INTEGER PRIMARY KEY, cupom_id INTEGER NOT NULL REFERENCES cupons(id),
+    product_id TEXT, item_id TEXT, categoria TEXT,
+    aplicavel INTEGER NOT NULL DEFAULT 0, verificado_em DATETIME, observacao TEXT,
+    UNIQUE(cupom_id,product_id,item_id)
+);
+"""
 
 
 class MigracaoIndiceFilaTest(unittest.TestCase):
@@ -40,6 +57,7 @@ class MigracaoIndiceFilaTest(unittest.TestCase):
 
         dotenv = types.ModuleType("dotenv")
         dotenv.load_dotenv = lambda *args, **kwargs: False
+        dotenv.set_key = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Gravação dotenv proibida"))
         self.enterContext(patch.dict(os.environ, {
             "BOT_PROMOCOES_CAMINHO_BANCO": str(self.banco),
             "MODO_SIMULACAO": "true",
@@ -51,7 +69,8 @@ class MigracaoIndiceFilaTest(unittest.TestCase):
         self.enterContext(patch("socket.create_connection", side_effect=AssertionError("Rede proibida")))
         self.enterContext(patch("subprocess.Popen", side_effect=AssertionError("Processo externo proibido")))
         self.enterContext(patch("webbrowser.open", side_effect=AssertionError("Navegador proibido")))
-        for nome in ("caminhos", "seguranca_publicacao", "migrar_publicacao", "fila_publicacao"):
+        for nome in ("caminhos", "seguranca_publicacao", "migrar_publicacao", "fila_publicacao",
+                     "revalidar_oferta", "renovar_token", "afiliado", "gerar_promocao", "processar_prontos"):
             sys.modules.pop(nome, None)
         self.seguranca = importlib.import_module("seguranca_publicacao")
         self.migrar = importlib.import_module("migrar_publicacao")
@@ -66,7 +85,7 @@ class MigracaoIndiceFilaTest(unittest.TestCase):
         caminho = caminho or self.banco
         with contextlib.closing(sqlite3.connect(caminho)) as conexao:
             conexao.execute(f"PRAGMA encoding='{encoding}'")
-            conexao.execute(f"""
+            definicao = f"""
                 CREATE TABLE fila_publicacao (
                     id {definicao_id},
                     item_id TEXT COLLATE {collation_item},
@@ -75,17 +94,32 @@ class MigracaoIndiceFilaTest(unittest.TestCase):
                     status TEXT,
                     affiliate_url TEXT,
                     mensagem_final TEXT,
-                    prova_legada BLOB
+                    prova_legada BLOB,
+                    fonte TEXT, categoria TEXT, termo TEXT, product_id TEXT,
+                    preco REAL, trend_score REAL, deal_score REAL, confianca REAL,
+                    opportunity_score REAL, criado_em DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    origem_oportunidade TEXT, carryover_de_id INTEGER,
+                    copy_gerada_em DATETIME, copy_editada_em DATETIME,
+                    affiliate_url_verificada INTEGER DEFAULT 0,
+                    affiliate_url_verificada_em DATETIME, affiliate_product_id TEXT,
+                    affiliate_item_id TEXT, affiliate_url_destino TEXT,
+                    affiliate_verificacao_modo TEXT, affiliate_social_destino TEXT,
+                    oferta_valida INTEGER DEFAULT 0, oferta_revalidada_em DATETIME,
+                    titulo_ia TEXT, titulo_ia_provedor TEXT, titulo_manual TEXT,
+                    titulo_final TEXT, titulo_origem TEXT, titulo_gerado_em DATETIME,
+                    titulo_editado_em DATETIME
                     {restricao_tabela}
                 ) {opcoes_tabela}
-            """)
+            """
+            conexao.execute(definicao.replace("DATETIME", "TEXT") if "STRICT" in opcoes_tabela else definicao)
             for fila_id, item_id, data in (linhas if linhas is not None else [
                 (7, "MLB123", "2026-11-10"),
                 (18, "MLB456", "2026-11-10"),
                 (31, "MLB123", "2026-11-11"),
             ]):
                 conexao.execute("""
-                    INSERT INTO fila_publicacao VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO fila_publicacao(id,item_id,data_operacional,produto,status,affiliate_url,mensagem_final,prova_legada)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, (fila_id, item_id, data, "Produto sintético", "mensagem_pronta",
                       "https://mock.local/afiliado", "Histórico preservado", b"\x00\xff"))
             if indice:

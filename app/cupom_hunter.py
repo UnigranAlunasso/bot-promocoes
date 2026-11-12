@@ -3,6 +3,7 @@ from datetime import datetime
 from pathlib import Path
 
 from caminhos import resolver_caminho_banco
+from contratos_sqlite import exigir_contratos_existentes
 
 
 # ============================================================
@@ -17,6 +18,7 @@ CAMINHO_BANCO = resolver_caminho_banco()
 # ============================================================
 
 def garantir_tabelas():
+    exigir_contratos_existentes(CAMINHO_BANCO, ("cupons", "cupom_aplicabilidade"))
     conexao = sqlite3.connect(
         CAMINHO_BANCO
     )

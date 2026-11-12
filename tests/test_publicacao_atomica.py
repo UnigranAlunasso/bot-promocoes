@@ -12,6 +12,7 @@ import unittest
 
 from pathlib import Path
 from unittest.mock import patch
+from suporte_publicacao_isolada import instalar_barreira, resposta_ml_publicacao_legada
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +30,7 @@ MENSAGEM = (
 URL_AFILIADO = "https://meli.la/oferta-segura"
 
 AMBIENTE_TESTE = {
+    "MERCADO_LIVRE_ACCESS_TOKEN": "token-ml-unitario",
     "MODO_SIMULACAO": "false",
     "PUBLICACAO_ATIVA": "true",
     "ML_TELEGRAM_AUTORIZADO": "true",
@@ -52,8 +54,10 @@ def _httpx_falso():
     modulo = types.ModuleType("httpx")
     modulo.TimeoutException = type("TimeoutException", (Exception,), {})
     modulo.RequestError = type("RequestError", (Exception,), {})
-    modulo.post = lambda *args, **kwargs: None
-    modulo.get = lambda *args, **kwargs: None
+    def bloquear(*args, **kwargs):
+        raise AssertionError("HTTP deve ser simulado explicitamente no teste")
+    modulo.post = bloquear
+    modulo.get = resposta_ml_publicacao_legada
     return modulo
 
 
@@ -68,7 +72,7 @@ def _criar_fila(caminho, quantidade=3):
                 categoria TEXT,
                 termo TEXT,
                 item_id TEXT NOT NULL,
-                product_id TEXT NOT NULL,
+                product_id TEXT,
                 produto TEXT NOT NULL,
                 preco REAL NOT NULL,
                 status TEXT NOT NULL,
@@ -86,7 +90,14 @@ def _criar_fila(caminho, quantidade=3):
                 confianca REAL,
                 opportunity_score REAL,
                 origem_oportunidade TEXT,
-                carryover_de_id INTEGER
+                carryover_de_id INTEGER,
+                criado_em DATETIME DEFAULT CURRENT_TIMESTAMP,
+                copy_gerada_em DATETIME, copy_editada_em DATETIME,
+                affiliate_social_destino TEXT,
+                oferta_valida INTEGER DEFAULT 0, oferta_revalidada_em DATETIME,
+                titulo_ia TEXT, titulo_ia_provedor TEXT, titulo_manual TEXT,
+                titulo_final TEXT, titulo_origem TEXT, titulo_gerado_em DATETIME,
+                titulo_editado_em DATETIME
             )
         """)
 
@@ -146,6 +157,8 @@ class PublicacaoAtomicaTest(unittest.TestCase):
         self.temporario = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporario.cleanup)
         self.banco = str(Path(self.temporario.name) / "publicacao.db")
+        os.environ["BOT_PROMOCOES_CAMINHO_BANCO"] = self.banco
+        self.addCleanup(instalar_barreira(self.temporario.name, permitir_filhos=True).close)
         _criar_fila(self.banco)
 
         for nome in (
@@ -155,6 +168,8 @@ class PublicacaoAtomicaTest(unittest.TestCase):
             "afiliado",
             "desempenho",
             "fila_publicacao",
+            "revalidar_oferta",
+            "renovar_token",
         ):
             sys.modules.pop(nome, None)
 
@@ -532,7 +547,7 @@ class PublicacaoAtomicaTest(unittest.TestCase):
     def test_fila_usa_indice_unico_para_mesmo_item_no_dia(self):
         fila = importlib.import_module("fila_publicacao")
 
-        with tempfile.TemporaryDirectory() as diretorio:
+        with tempfile.TemporaryDirectory(dir=self.temporario.name) as diretorio:
             fila.CAMINHO_BANCO = str(Path(diretorio) / "fila.db")
             _criar_fila(fila.CAMINHO_BANCO, quantidade=0)
             caminho_original = self.seguranca.CAMINHO_BANCO

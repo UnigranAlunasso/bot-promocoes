@@ -26,6 +26,7 @@ from caminhos import (
 )
 
 from desempenho import registrar_publicacao
+from revalidar_oferta import revalidar_fila
 
 
 load_dotenv()
@@ -162,17 +163,21 @@ def enviar_para_telegram(
 
     dados = resposta.json()
 
-    if not dados.get("ok"):
+    if not isinstance(dados, dict) or dados.get("ok") is not True:
         descricao = dados.get(
             "description",
             "Erro desconhecido."
-        )
+        ) if isinstance(dados, dict) else "Resposta inválida."
 
         raise RuntimeError(
             f"Telegram respondeu: {descricao}"
         )
 
-    return dados["result"]
+    resultado = dados.get("result")
+    if (not isinstance(resultado, dict) or type(resultado.get("message_id")) is not int
+            or resultado["message_id"] <= 0):
+        raise RuntimeError("Telegram não retornou um recibo de envio verificável.")
+    return resultado
 
 
 # ============================================================
@@ -296,6 +301,22 @@ def publicar(promocao):
         return False
 
     with bloqueio:
+        # A aprovação humana pode demorar. Reusar a mesma revalidação do
+        # afiliado depois dela, ainda em reservada e antes de iniciar o envio.
+        try:
+            revalidacao = revalidar_fila(id_fila)
+            oferta_atual = (isinstance(revalidacao, dict) and revalidacao.get("sucesso")
+                            and revalidacao.get("oferta_valida"))
+        except Exception:
+            oferta_atual = False
+            revalidacao = {"motivo": "Revalidação comercial inconclusiva."}
+        if not oferta_atual:
+            motivo = str(revalidacao.get("motivo") or revalidacao.get("motivos_invalidacao") or "Oferta atual não comprovada.") if isinstance(revalidacao, dict) else "Revalidação comercial inválida."
+            cancelar_reserva_publicacao(id_fila, CANAL, TELEGRAM_CHAT_ID, token_reserva,
+                                       motivo=motivo, mensagem=mensagem_final)
+            print("\n🔒 ENVIO NÃO INICIADO:", motivo)
+            return False
+
         iniciou, motivo = iniciar_envio_publicacao(
             fila_id=id_fila,
             canal=CANAL,

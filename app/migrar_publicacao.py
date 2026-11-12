@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 import seguranca_publicacao as seguranca
+from expressoes_sqlite import validar_expressoes_esquema, verificar_integridade_segura
 
 from caminhos import (
     exigir_banco_existente,
@@ -42,33 +43,28 @@ def criar_backup_sqlite(
             f"Backup já existe: {destino}"
         )
 
-    destino.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
     propria = conexao_origem is None
     origem_conexao = conexao_origem if not propria else sqlite3.connect(
         origem.as_uri() + "?mode=ro",
         uri=True,
     )
-    destino_conexao = sqlite3.connect(
-        destino,
-    )
+    destino_conexao = None
 
     try:
         validar_conexao_banco(origem_conexao, origem)
+        validar_expressoes_esquema(origem_conexao.cursor())
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino_conexao = sqlite3.connect(destino)
         origem_conexao.backup(
             destino_conexao,
         )
-        integridade = destino_conexao.execute(
-            "PRAGMA integrity_check"
-        ).fetchone()[0]
+        integridade = verificar_integridade_segura(destino_conexao)
         if integridade != "ok":
             raise RuntimeError("O snapshot SQLite não passou no integrity_check.")
 
     finally:
-        destino_conexao.close()
+        if destino_conexao is not None:
+            destino_conexao.close()
         if propria:
             origem_conexao.close()
 
@@ -103,6 +99,7 @@ def aplicar_migracao(
     caminho = exigir_banco_existente(caminho_banco)
     identidade = _identidade_banco(caminho)
     conexao = seguranca._abrir_conexao_publicacao(caminho)
+    transacao_iniciada = False
 
     def verificar_identidade():
         try:
@@ -113,6 +110,8 @@ def aplicar_migracao(
             raise RuntimeError("Identidade do banco solicitado não pode mais ser confirmada.") from erro
 
     try:
+        if conexao.in_transaction:
+            raise RuntimeError("Conexão de migração já possui uma transação pendente.")
         verificar_identidade()
         diagnostico = executar_pre_verificacao(caminho, conexao=conexao)
         if diagnostico["erros"]:
@@ -120,8 +119,11 @@ def aplicar_migracao(
         verificar_identidade()
         backup = criar_backup_sqlite(caminho, caminho_backup, conexao_origem=conexao)
         verificar_identidade()
+        conexao.execute("BEGIN IMMEDIATE")
+        transacao_iniciada = True
         seguranca.aplicar_migracao_publicacao(
             caminho, conexao=conexao, verificar_identidade=verificar_identidade,
+            gerenciar_transacao=False,
         )
         verificar_identidade()
         seguranca.garantir_tabelas_seguranca(caminho, conexao=conexao)
@@ -133,7 +135,13 @@ def aplicar_migracao(
         ):
             raise RuntimeError("Verificação posterior não confirmou o esquema completo e o índice do banco solicitado.")
         posterior["identidade_arquivo"] = identidade
-        return backup, posterior
+        resultado = backup, posterior
+        conexao.execute("COMMIT")
+        return resultado
+    except BaseException:
+        if transacao_iniciada and conexao.in_transaction:
+            conexao.execute("ROLLBACK")
+        raise
     finally:
         conexao.close()
 

@@ -3,9 +3,19 @@ from pathlib import Path
 
 from caracteristicas_copy import analisar_titulo
 from caminhos import resolver_caminho_banco
+from contratos_sqlite import exigir_contratos_existentes, validar_contratos_publicacao
+from expressoes_sqlite import validar_expressoes_esquema
+from triggers_publicacao import validar_triggers_publicacao
+from esquema_fila import identificador_sqlite
 
 
 CAMINHO_BANCO = resolver_caminho_banco()
+
+
+def _validar_escrita_desempenho(cursor):
+    validar_expressoes_esquema(cursor)
+    validar_contratos_publicacao(cursor, tabelas=("desempenho_publicacao",))
+    validar_triggers_publicacao(cursor, tabelas_gravadas=("desempenho_publicacao",))
 
 
 # ============================================================
@@ -22,11 +32,11 @@ def garantir_coluna(
     """)
 
     colunas = {
-        linha[1]
+        identificador_sqlite(linha[1])
         for linha in cursor.fetchall()
     }
 
-    if nome not in colunas:
+    if identificador_sqlite(nome) not in colunas:
         cursor.execute(
             f"""
             ALTER TABLE desempenho_publicacao
@@ -40,6 +50,7 @@ def garantir_coluna(
 # ============================================================
 
 def garantir_tabela_desempenho():
+    exigir_contratos_existentes(CAMINHO_BANCO, ("desempenho_publicacao",), permitir_legado=True)
     conexao = sqlite3.connect(
         CAMINHO_BANCO
     )
@@ -184,7 +195,7 @@ def registrar_publicacao(
     try:
         tabela = conexao_verificacao.execute("""
             SELECT 1 FROM sqlite_master
-            WHERE type = 'table' AND name = 'desempenho_publicacao'
+            WHERE type = 'table' AND name = 'desempenho_publicacao' COLLATE NOCASE
         """).fetchone()
     finally:
         conexao_verificacao.close()
@@ -192,11 +203,32 @@ def registrar_publicacao(
     if not tabela:
         return False, "Estrutura de desempenho não migrada."
 
+    try:
+        exigir_contratos_existentes(CAMINHO_BANCO, ("desempenho_publicacao",))
+    except RuntimeError as erro:
+        return False, str(erro)
+
     conexao = sqlite3.connect(
         CAMINHO_BANCO
     )
 
+    try:
+        return _registrar_publicacao_na_conexao(conexao, fila_id, canal, mensagem_id)
+    finally:
+        # Inclusive falha de leitura/análise após BEGIN: liberar a transação
+        # e a trava; métricas nunca deixam uma conexão de escrita pendurada.
+        conexao.close()
+
+
+def _registrar_publicacao_na_conexao(conexao, fila_id, canal, mensagem_id):
     cursor = conexao.cursor()
+
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+        _validar_escrita_desempenho(cursor)
+    except (ValueError, sqlite3.Error) as erro:
+        conexao.rollback()
+        return False, f"Contrato de gravação de desempenho incompatível: {erro}"
 
     cursor.execute("""
         SELECT
@@ -215,8 +247,6 @@ def registrar_publicacao(
     promocao = cursor.fetchone()
 
     if not promocao:
-        conexao.close()
-
         return (
             False,
             "Promoção não encontrada."
@@ -350,7 +380,6 @@ def registrar_publicacao(
         ))
 
         conexao.commit()
-        conexao.close()
 
         return (
             True,
@@ -358,8 +387,6 @@ def registrar_publicacao(
         )
 
     except sqlite3.IntegrityError:
-        conexao.close()
-
         return (
             False,
             "Essa publicação já está registrada."
@@ -447,16 +474,17 @@ def atualizar_metricas(
           AND canal = ?
     """
 
-    cursor.execute(
-        sql,
-        valores
-    )
-
-    conexao.commit()
-
-    alterados = cursor.rowcount
-
-    conexao.close()
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+        _validar_escrita_desempenho(cursor)
+        cursor.execute(sql, valores)
+        alterados = cursor.rowcount
+        conexao.commit()
+    except (ValueError, sqlite3.Error) as erro:
+        conexao.rollback()
+        return False, f"Contrato de gravação de desempenho incompatível: {erro}"
+    finally:
+        conexao.close()
 
     if alterados == 0:
         return (
