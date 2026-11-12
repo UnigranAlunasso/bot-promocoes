@@ -1,13 +1,13 @@
 import base64
 import getpass
 import hashlib
-import os
 import secrets
+import sys
+import warnings
 import webbrowser
 from urllib.parse import urlencode
 
-from dotenv import load_dotenv
-
+from credenciais_oauth import ENV_PATH, PREFIXO, ArmazenamentoOAuth, ErroOAuth, digest
 from trocar_token import trocar_token
 
 
@@ -31,15 +31,27 @@ def criar_autorizacao(
     client_id=None,
     redirect_uri=None,
     abrir_navegador=None,
+    caminho_config=None,
 ):
     """Inicia OAuth e mantém os dados PKCE apenas no retorno em memória."""
-    load_dotenv()
-
-    client_id = client_id or os.getenv("MERCADO_LIVRE_CLIENT_ID")
-    redirect_uri = redirect_uri or os.getenv("MERCADO_LIVRE_REDIRECT_URI")
+    configuracao_esperada = None
+    if not client_id or not redirect_uri:
+        try:
+            arquivo = ArmazenamentoOAuth(ENV_PATH if caminho_config is None else caminho_config)
+            with arquivo.bloquear():
+                snapshot = arquivo.ler()
+                client_id = client_id or snapshot.valores.get(PREFIXO + "CLIENT_ID")
+                redirect_uri = redirect_uri or snapshot.valores.get(PREFIXO + "REDIRECT_URI")
+                configuracao_esperada = digest(snapshot.bruto)
+        except ErroOAuth as erro:
+            print(erro.codigo)
+            return None
+        except Exception:
+            print("configuracao_oauth_invalida")
+            return None
 
     if not client_id or not redirect_uri:
-        print("ERRO: Client ID ou Redirect URI não encontrados no .env")
+        print("configuracao_oauth_invalida")
         return None
 
     code_verifier, code_challenge = gerar_pkce()
@@ -81,6 +93,7 @@ def criar_autorizacao(
         "code_challenge": code_challenge,
         "state": state,
         "authorization_url": url,
+        "configuracao_esperada": configuracao_esperada,
     }
 
 
@@ -88,22 +101,34 @@ def executar(
     entrada_segura=None,
     abrir_navegador=None,
     trocar_token_fn=trocar_token,
+    caminho_config=None,
 ):
     """Conclui OAuth no mesmo processo que criou o verifier PKCE."""
-    autorizacao = criar_autorizacao(abrir_navegador=abrir_navegador)
+    if entrada_segura is None and not sys.stdin.isatty():
+        print("terminal_protegido_indisponivel")
+        return 1
+    autorizacao = criar_autorizacao(abrir_navegador=abrir_navegador, caminho_config=caminho_config)
 
     if not autorizacao:
         return 1
 
     entrada_segura = entrada_segura or getpass.getpass
-    redirect_recebido = entrada_segura(
-        "Cole a URL completa de retorno OAuth (entrada oculta): "
-    ).strip()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            redirect_recebido = entrada_segura(
+                "Cole a URL completa de retorno OAuth (entrada oculta): "
+            ).strip()
+    except (Exception, KeyboardInterrupt):
+        print("terminal_protegido_falhou")
+        return 1
 
     sucesso, mensagem = trocar_token_fn(
         redirect_recebido,
         autorizacao["code_verifier"],
         autorizacao["state"],
+        caminho_config=caminho_config,
+        configuracao_esperada=autorizacao["configuracao_esperada"],
     )
 
     print(mensagem)

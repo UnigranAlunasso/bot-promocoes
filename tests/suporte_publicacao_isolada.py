@@ -11,10 +11,49 @@ import sqlite3
 import subprocess
 import sys
 import types
+import importlib
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
+import httpx as httpx_instalado
+from dotenv import parser as parser_dotenv_instalado
+
 _SYSTEMROOT = os.environ.get("SystemRoot")
+
+
+def preparar_oauth_isolado(pasta):
+    """Adapta os fixtures de publicação ao armazenamento OAuth explícito.
+
+    Mantém a consulta /users/me no transporte falso já definido pelo teste.
+    Não simula sucesso do validador e não permite POST de renovação.
+    """
+    token = os.environ.get("MERCADO_LIVRE_ACCESS_TOKEN")
+    if token not in {"token-ml-unitario", "token-ml-sintetico"}:
+        raise AssertionError("Somente credencial fixa do fixture é permitida")
+    raiz = Path(pasta).resolve()
+    caminho = raiz / "oauth-publicacao.fixture"
+    caminho.write_text("MERCADO_LIVRE_ACCESS_TOKEN=" + token + "\n"
+        "MERCADO_LIVRE_REFRESH_TOKEN=refresh-publicacao-ficticio\n"
+        "MERCADO_LIVRE_CLIENT_ID=cliente-publicacao-ficticio\n"
+        "MERCADO_LIVRE_CLIENT_SECRET=segredo-publicacao-ficticio\n"
+        "MERCADO_LIVRE_TOKEN_EXPIRA_EM=4102444800\n", encoding="utf-8")
+    consultar = sys.modules["httpx"].get
+    def responder(pedido):
+        if pedido.method != "GET" or str(pedido.url) != "https://api.mercadolibre.com/users/me":
+            raise AssertionError("OAuth fora da verificação sintética esperada")
+        resposta = consultar(str(pedido.url), headers={"Authorization": pedido.headers["Authorization"]})
+        return httpx_instalado.Response(resposta.status_code, json=resposta.json(), request=pedido)
+    renovar = importlib.import_module("renovar_token")
+    cofre = importlib.import_module("credenciais_oauth")
+    requisitar = cofre.requisicao
+    def requisicao_isolada(method, url, *, transporte=None, **kw):
+        return requisitar(method, url, transporte=httpx_instalado.MockTransport(responder), **kw)
+    pilha = contextlib.ExitStack()
+    pilha.enter_context(patch.dict(sys.modules, {"dotenv.parser": parser_dotenv_instalado}))
+    pilha.enter_context(patch.object(renovar, "ENV_PATH", caminho))
+    pilha.enter_context(patch.object(cofre, "httpx", httpx_instalado))
+    pilha.enter_context(patch.object(cofre, "requisicao", requisicao_isolada))
+    return pilha
 
 
 def resposta_ml_publicacao_legada(url, **kwargs):
@@ -83,6 +122,10 @@ def instalar_barreira(pasta, *, permitir_filhos=False):
         if evento in {"open", "os.listdir", "os.scandir"} and isinstance(args[0], (str, bytes, os.PathLike)):
             caminho = Path(os.fsdecode(args[0]))
             texto = caminho.as_posix().lower()
+            if (evento == "open" and (".oauth." in caminho.name.lower()
+                    or caminho.name.startswith(".tmp_oauth_"))
+                    and not caminho.resolve().is_relative_to(raiz)):
+                raise AssertionError("Artefato OAuth fora do diretório temporário proibido")
             if (caminho.name.lower() == ".env"
                     or texto.endswith("/data/promocoes.db")
                     or "/data/edge_afiliado" in texto

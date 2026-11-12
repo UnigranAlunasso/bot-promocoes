@@ -1,6 +1,5 @@
 import os
-import math
-import re
+from ofertas_catalogo import filtrar_ofertas_catalogo, validar_detalhes_item_catalogo
 import sqlite3
 from pathlib import Path
 
@@ -186,23 +185,6 @@ def consultar_ofertas(
 # DEAL SCORE
 # ============================================================
 
-def filtrar_ofertas_catalogo(ofertas):
-    """Perfil mínimo verificável da resposta /products/{id}/items.
-
-    Não escolhe variação nem inventa disponibilidade ou reputação. Os detalhes
-    do item selecionado ainda precisam ser consultados antes do afiliado/envio.
-    """
-    if not isinstance(ofertas, list):
-        return []
-    def preco_valido(valor):
-        return type(valor) in (int, float) and math.isfinite(valor) and valor > 0
-    return [o for o in ofertas if isinstance(o, dict)
-            and isinstance(o.get("item_id"), str) and re.fullmatch(r"MLB\d+", o["item_id"])
-            and type(o.get("seller_id")) is int and o["seller_id"] > 0
-            and o.get("currency_id") == "BRL" and preco_valido(o.get("price"))
-            and (o.get("original_price") is None or preco_valido(o["original_price"]))]
-
-
 def validar_item_catalogo(product_id, item_id, oferta):
     """Confere identidade, preço, vendedor e perfil sem variação ambígua."""
     try:
@@ -214,19 +196,7 @@ def validar_item_catalogo(product_id, item_id, oferta):
         item = resposta.json()
     except (httpx.TimeoutException, httpx.RequestError, ValueError):
         return False, "Consulta dos detalhes do item inconclusiva."
-    if not isinstance(item, dict) or item.get("id") != item_id or item.get("catalog_product_id") != product_id:
-        return False, "Produto ou Item ID dos detalhes diverge da oferta selecionada."
-    if item.get("status") != "active" or type(item.get("available_quantity")) is not int or item["available_quantity"] <= 0:
-        return False, "Item não está comprovadamente disponível para envio da oferta."
-    if type(item.get("seller_id")) is not int or item["seller_id"] != oferta.get("seller_id"):
-        return False, "Vendedor dos detalhes diverge da oferta selecionada."
-    if item.get("variations") != []:
-        return False, "Variação ausente ou ambígua: seleção exata não demonstrada; revisão manual necessária."
-    if (type(item.get("price")) not in (int, float) or not math.isfinite(item["price"])
-            or item["price"] <= 0 or item.get("currency_id") != "BRL"
-            or abs(item["price"] - oferta["price"]) >= TOLERANCIA_PRECO):
-        return False, "Preço ou moeda dos detalhes diverge da oferta selecionada."
-    return True, "Item, vendedor, preço e ausência de variação confirmados."
+    return validar_detalhes_item_catalogo(product_id, item_id, oferta, item, tolerancia_preco=TOLERANCIA_PRECO)
 
 
 def calcular_ranking_ofertas(

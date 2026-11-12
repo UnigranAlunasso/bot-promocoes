@@ -14,8 +14,8 @@ from fila_publicacao import (
     buscar_campeao_dia_anterior,
     data_operacional_atual
 )
-from llm_router import analisar_produto_llm
-from revalidar_oferta import filtrar_ofertas_catalogo
+from ofertas_catalogo import filtrar_ofertas_catalogo
+from perfil_coleta import obter_perfil
 
 
 load_dotenv()
@@ -242,6 +242,8 @@ def analisar_produto_novo_fila(
     O LLM não altera preço, scores, IDs ou aprovação.
     """
 
+    if obter_perfil() is not None:
+        obter_perfil().vetar("ia_bloqueada")
     produto_original = (
         oportunidade.get(
             "produto"
@@ -254,6 +256,7 @@ def analisar_produto_novo_fila(
     )
 
     try:
+        from llm_router import analisar_produto_llm
         analise = analisar_produto_llm(
             produto=produto_original,
             categoria=categoria
@@ -688,6 +691,9 @@ class PrazoTermoEsgotado(Exception):
 
 
 def verificar_prazo_termo(deadline):
+    if obter_perfil() is not None:
+        obter_perfil().restante()
+        return
     if deadline is None:
         return
 
@@ -719,6 +725,8 @@ def get_ml(
     params=None,
     deadline=None
 ):
+    if obter_perfil() is not None:
+        return obter_perfil().request("GET", url, headers=headers, params=params)
     verificar_prazo_termo(
         deadline
     )
@@ -750,6 +758,19 @@ def get_ml(
         return None
 
 
+def _json_ml(resposta, formato):
+    perfil = obter_perfil()
+    if perfil is not None:
+        return perfil.json(resposta, formato)
+    try:
+        dados = resposta.json()
+    except (ValueError, RecursionError):
+        return None
+    if formato == "categorias":
+        return dados if isinstance(dados, list) and all(isinstance(v, dict) for v in dados) else None
+    return dados if isinstance(dados, dict) else None
+
+
 # ============================================================
 # DESCOBRIR CATEGORIAS
 # ============================================================
@@ -767,7 +788,7 @@ def descobrir_categorias_ml(
         headers=headers,
         params={
             "q": termo,
-            "limit": 5
+            "limit": 1 if obter_perfil() is not None else 5
         },
         deadline=deadline
     )
@@ -795,10 +816,9 @@ def descobrir_categorias_ml(
 
         return []
 
-    try:
-        dados = resposta.json()
-    except ValueError:
-        return []
+    dados = _json_ml(resposta, "categorias")
+    if obter_perfil() is not None:
+        return dados[:1]
 
     return (
         dados
@@ -836,17 +856,16 @@ def buscar_caminho_categoria(
             category_id
         ]
 
-    try:
-        dados = resposta.json()
-    except ValueError:
-        return [
-            category_id
-        ]
+    dados = _json_ml(resposta, "categoria")
+    if not isinstance(dados, dict):
+        return [category_id]
 
     caminho = dados.get(
         "path_from_root",
         []
     )
+    if not isinstance(caminho, list) or any(not isinstance(c, dict) for c in caminho):
+        return [category_id]
 
     ids = [
         categoria.get(
@@ -893,9 +912,8 @@ def buscar_mais_vendidos(
     ):
         return []
 
-    try:
-        dados = resposta.json()
-    except ValueError:
+    dados = _json_ml(resposta, "produtos")
+    if not isinstance(dados, dict) or not isinstance(dados.get("content", []), list):
         return []
 
     return dados.get(
@@ -928,10 +946,10 @@ def buscar_detalhes_produto(
     ):
         return None
 
-    try:
-        return resposta.json()
-    except ValueError:
-        return None
+    dados = _json_ml(resposta, "produto")
+    if obter_perfil() is not None and dados["id"] != product_id:
+        obter_perfil().falhar("resposta_incompativel")
+    return dados
 
 
 # ============================================================
@@ -1135,6 +1153,10 @@ def encontrar_produto(
 ):
     for resultado in mais_vendidos:
 
+        perfil = obter_perfil()
+        if not isinstance(resultado, dict):
+            continue
+
         verificar_prazo_termo(
             deadline
         )
@@ -1150,6 +1172,11 @@ def encontrar_produto(
 
         if not product_id:
             continue
+
+        if perfil is not None:
+            if perfil.produtos >= perfil.max_produtos:
+                perfil.falhar("limite_produtos_atingido")
+            perfil.produtos += 1
 
         produto = buscar_detalhes_produto(
             product_id,
@@ -1171,6 +1198,8 @@ def encontrar_produto(
             termo_validacao,
             nome
         ):
+            if perfil is not None:
+                perfil.produto_selecionado = produto
             return produto
 
     return None
@@ -1210,11 +1239,19 @@ def encontrar_produto_por_categorias(
         if not category_id:
             continue
 
+        perfil = obter_perfil()
+        if perfil is not None:
+            if perfil.categorias and category_id not in perfil.categorias:
+                perfil.falhar("limite_categorias_atingido")
+            perfil.categorias.add(category_id)
+
         caminho = buscar_caminho_categoria(
             category_id,
             headers,
             deadline=deadline
         )
+        if perfil is not None:
+            caminho = [category_id]
 
         for categoria_teste in caminho:
 
@@ -1291,15 +1328,17 @@ def buscar_ofertas(
 
         return []
 
-    try:
-        dados = resposta.json()
-    except ValueError:
+    dados = _json_ml(resposta, "ofertas")
+    if not isinstance(dados, dict):
         return []
-
-    return filtrar_ofertas_catalogo(dados.get(
-        "results",
-        []
-    ))
+    ofertas = dados.get("results", [])
+    perfil = obter_perfil()
+    if perfil is not None:
+        ofertas = ofertas[:max(0, perfil.max_ofertas - perfil.examinadas)]
+    validas = filtrar_ofertas_catalogo(ofertas)
+    if perfil is not None:
+        perfil.observar(getattr(perfil, "produto_selecionado", {"id": product_id, "name": "Não informado"}), ofertas, validas)
+    return validas
 
 
 # ============================================================
@@ -1465,6 +1504,8 @@ def salvar_ofertas_no_banco(
     product_id,
     ofertas
 ):
+    if obter_perfil() is not None:
+        obter_perfil().vetar("persistencia_bloqueada")
     ofertas_validas = [
         oferta
         for oferta in ofertas
@@ -2237,9 +2278,16 @@ def montar_ranking_final(
 # EXECUTAR RADAR
 # ============================================================
 
-def executar_radar():
+def executar_radar(*, homologacao=None):
 
-    if not ACCESS_TOKEN:
+    perfil = obter_perfil()
+    if homologacao is not perfil:
+        raise ValueError("Homologação exige o perfil ativo e suas barreiras.")
+    if perfil is not None:
+        perfil.restante()
+    access_token = perfil._token if perfil is not None else ACCESS_TOKEN
+
+    if not access_token:
         print(
             "Access Token não encontrado "
             "no .env"
@@ -2249,12 +2297,13 @@ def executar_radar():
 
     headers = {
         "Authorization":
-            f"Bearer {ACCESS_TOKEN}"
+            f"Bearer {access_token}"
     }
 
-    hoje = data_operacional_atual()
+    hoje = "homologacao" if perfil is not None else data_operacional_atual()
 
-    termos = buscar_top_termos()
+    termos = ([dict(keyword=perfil.termo, categoria="homologacao", trend_score=0)]
+              if perfil is not None else buscar_top_termos())
 
     oportunidades_hoje = []
 
@@ -2336,12 +2385,12 @@ def executar_radar():
             time.monotonic()
             + LIMITE_SEGUNDOS_POR_TERMO
         )
+        if perfil is not None:
+            deadline_termo = perfil.deadline
 
         try:
             for variacao in (
-                gerar_variacoes_termo(
-                    keyword
-                )
+                ([keyword] if perfil is not None else gerar_variacoes_termo(keyword))
             ):
                 verificar_prazo_termo(
                     deadline_termo
@@ -2477,10 +2526,8 @@ def executar_radar():
             )
         )
 
-        salvar_ofertas_no_banco(
-            product_id,
-            ofertas
-        )
+        if perfil is None:
+            salvar_ofertas_no_banco(product_id, ofertas)
 
         ranking = calcular_deal_score(
             ofertas
@@ -2664,6 +2711,10 @@ def executar_radar():
     # ========================================================
     # CAMPEÃO DE ONTEM / NOVA OFERTA DO MESMO PRODUTO
     # ========================================================
+
+    if perfil is not None:
+        perfil.restante()
+        return perfil.resumo()
 
     revalidado_ontem = revalidar_campeao_ontem(
         headers

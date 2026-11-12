@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 import test_migracao_indice_fila as fixtures
-from suporte_publicacao_isolada import instalar_barreira
+from suporte_publicacao_isolada import instalar_barreira, preparar_oauth_isolado
 
 PRODUTO = "Fone de ouvido Bluetooth Sintetico"
 PRODUCT_ID = "MLB900000001"
@@ -105,6 +105,7 @@ class CicloCompletoTest(unittest.TestCase):
                      "radar_mercadolivrre", "afiliado", "revalidar_oferta", "llm_router",
                      "processar_prontos", "publicador_telegram"):
             self.modulos[nome] = importlib.import_module(nome)
+        self.addCleanup(preparar_oauth_isolado(self.f.pasta).close)
         self.enterContext(patch.object(self.s, "_terminal_interativo", return_value=True))
         self.enterContext(patch("builtins.input", side_effect=self.entrada))
         self.edge = self.enterContext(patch.object(self.modulos["afiliado"], "requisitar_link_afiliado_no_edge", side_effect=self.gerador_edge))

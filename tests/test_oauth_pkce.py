@@ -1,318 +1,94 @@
+"""Regressões PKCE existentes, agora com armazenamento e transporte sintéticos."""
 import base64
 import contextlib
 import hashlib
+import importlib
 import io
-import os
-from pathlib import Path
-import runpy
+import json
 import sys
-import types
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
-
-ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "app"
-
-VERIFIER = "verificador-pkce-sintetico"
-STATE = "state-sintetico"
-CODIGO = "codigo-autorizacao-sintetico"
-ACCESS_TOKEN = "access-token-sintetico"
-REFRESH_TOKEN = "refresh-token-sintetico"
-REDIRECT_URI = "https://mock.local/callback"
-
-
-def desafio_para(verifier):
-    return base64.urlsafe_b64encode(
-        hashlib.sha256(verifier.encode("utf-8")).digest()
-    ).decode("utf-8").rstrip("=")
-
-
-class Resposta:
-    def __init__(self, status_code=200, dados=None, json_invalido=False):
-        self.status_code = status_code
-        self._dados = {} if dados is None else dados
-        self.json_invalido = json_invalido
-
-    def json(self):
-        if self.json_invalido:
-            raise ValueError("json inválido simulado")
-        return self._dados
-
-
-class HttpMock(types.ModuleType):
-    class TimeoutException(Exception):
-        pass
-
-    class RequestError(Exception):
-        pass
-
-    def __init__(
-        self,
-        dados=None,
-        status_code=200,
-        erro=None,
-        json_invalido=False,
-    ):
-        super().__init__("httpx")
-        self.dados = dados
-        self.status_code = status_code
-        self.erro = erro
-        self.json_invalido = json_invalido
-        self.chamadas = []
-
-    def post(self, url, **kwargs):
-        self.chamadas.append((url, kwargs))
-        if self.erro:
-            raise self.erro
-        return Resposta(
-            status_code=self.status_code,
-            dados=self.dados,
-            json_invalido=self.json_invalido,
-        )
-
-
-class DotenvMock(types.ModuleType):
-    def __init__(self):
-        super().__init__("dotenv")
-        self.carregamentos = 0
-        self.escritas = []
-
-    def load_dotenv(self, *args, **kwargs):
-        self.carregamentos += 1
-        return False
-
-    def set_key(self, *args, **kwargs):
-        self.escritas.append((args, kwargs))
-
-
-class NavegadorMock(types.ModuleType):
-    def __init__(self):
-        super().__init__("webbrowser")
-        self.urls = []
-
-    def open(self, url):
-        self.urls.append(url)
-        return True
+import httpx
+import test_oauth_seguranca as fixtures
 
 
 class OAuthPkceTest(unittest.TestCase):
-    def ambiente(self):
-        return patch.dict(
-            os.environ,
-            {
-                "MERCADO_LIVRE_CLIENT_ID": "cliente-sintetico",
-                "MERCADO_LIVRE_CLIENT_SECRET": "segredo-cliente-sintetico",
-                "MERCADO_LIVRE_REDIRECT_URI": REDIRECT_URI,
-            },
-            clear=True,
-        )
-
-    def carregar_troca(self, http, dotenv):
-        with patch.dict(
-            sys.modules,
-            {"httpx": http, "dotenv": dotenv},
-            clear=False,
-        ):
-            return runpy.run_path(
-                str(APP / "trocar_token.py"),
-                run_name="oauth_teste",
-            )
-
-    def carregar_autorizacao(self, trocar_token_fn, dotenv, navegador):
-        modulo_troca = types.ModuleType("trocar_token")
-        modulo_troca.trocar_token = trocar_token_fn
-
-        with patch.dict(
-            sys.modules,
-            {
-                "dotenv": dotenv,
-                "webbrowser": navegador,
-                "trocar_token": modulo_troca,
-            },
-            clear=False,
-        ):
-            return runpy.run_path(
-                str(APP / "oauth_mercadolivre.py"),
-                run_name="oauth_teste",
-            )
+    def setUp(self):
+        self.f = fixtures.OAuthSegurancaTest()
+        self.f.setUp()
+        self.addCleanup(self.f.doCleanups)
 
     def test_gerar_pkce_cria_desafio_s256_compativel(self):
-        dotenv = DotenvMock()
-        navegador = NavegadorMock()
-        namespace = self.carregar_autorizacao(
-            lambda *args: (False, "não usar"),
-            dotenv,
-            navegador,
-        )
-
-        verifier, challenge = namespace["gerar_pkce"]()
-
-        self.assertTrue(verifier)
-        self.assertEqual(challenge, desafio_para(verifier))
+        verifier, challenge = self.f.oauth.gerar_pkce()
+        self.assertTrue(43 <= len(verifier) <= 128)
+        self.assertEqual(challenge, base64.urlsafe_b64encode(
+            hashlib.sha256(verifier.encode()).digest()).decode().rstrip("="))
 
     def test_cli_preserva_verifier_em_memoria_ate_troca(self):
-        dotenv = DotenvMock()
-        http = HttpMock(
-            {
-                "access_token": ACCESS_TOKEN,
-                "refresh_token": REFRESH_TOKEN,
-                "expires_in": 3600,
-            }
-        )
-        troca = self.carregar_troca(http, dotenv)
-        navegador = NavegadorMock()
-        autorizacao = self.carregar_autorizacao(
-            troca["trocar_token"],
-            dotenv,
-            navegador,
-        )
-        globais_oauth = autorizacao["executar"].__globals__
-        challenge = desafio_para(VERIFIER)
-        redirect = f"{REDIRECT_URI}?code={CODIGO}&state={STATE}"
-
-        saida = io.StringIO()
-        with (
-            self.ambiente(),
-            patch.dict(
-                globais_oauth,
-                {"gerar_pkce": lambda: (VERIFIER, challenge)},
-            ),
-            patch.object(
-                globais_oauth["secrets"],
-                "token_urlsafe",
-                return_value=STATE,
-            ),
-            contextlib.redirect_stdout(saida),
-        ):
-            codigo_saida = autorizacao["executar"](
-                entrada_segura=lambda _prompt: redirect,
-                abrir_navegador=navegador.open,
-            )
-
-        self.assertEqual(codigo_saida, 0)
-        self.assertEqual(len(navegador.urls), 1)
-        self.assertEqual(len(http.chamadas), 1)
-        self.assertEqual(len(dotenv.escritas), 2)
-        self.assertEqual(
-            [escrita[0][1] for escrita in dotenv.escritas],
-            [
-                "MERCADO_LIVRE_ACCESS_TOKEN",
-                "MERCADO_LIVRE_REFRESH_TOKEN",
-            ],
-        )
-
-        url_autorizacao = navegador.urls[0]
-        parametros = parse_qs(urlparse(url_autorizacao).query)
-        self.assertEqual(parametros["code_challenge"], [challenge])
-        self.assertEqual(parametros["state"], [STATE])
-
-        dados_troca = http.chamadas[0][1]["data"]
-        self.assertEqual(dados_troca["code"], CODIGO)
-        self.assertEqual(dados_troca["code_verifier"], VERIFIER)
-
-        texto_saida = saida.getvalue()
-        for segredo in (
-            VERIFIER,
-            challenge,
-            STATE,
-            CODIGO,
-            ACCESS_TOKEN,
-            REFRESH_TOKEN,
-        ):
-            self.assertNotIn(segredo, texto_saida)
+        urls, trocas = [], []
+        verifier = "v" * 64
+        def entrada(_):
+            state = parse_qs(urlparse(urls[0]).query)["state"][0]
+            return f"https://mock.invalid/callback?code=codigo-ficticio&state={state}"
+        def trocar(*args, **kw):
+            trocas.append(args)
+            return self.f.trocar.trocar_token(*args, **kw, transporte=self.f.transporte, agora=lambda: self.f.agora)
+        desafio = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        with patch.object(self.f.oauth, "gerar_pkce", return_value=(verifier, desafio)), \
+             contextlib.redirect_stdout(io.StringIO()) as saida:
+            codigo = self.f.oauth.executar(entrada_segura=entrada,
+                abrir_navegador=lambda url: urls.append(url) or True, trocar_token_fn=trocar,
+                caminho_config=self.f.config)
+        self.assertEqual(codigo, 0, saida.getvalue())
+        self.assertEqual(len(urls), 1)
+        self.assertEqual(len(self.f.chamadas), 1)
+        self.assertEqual(trocas[0][1], verifier)
+        self.assertIn(fixtures.REFRESH.encode(), self.f.config.read_bytes())
+        for segredo in (verifier, desafio, fixtures.ACCESS, fixtures.REFRESH):
+            self.assertNotIn(segredo, saida.getvalue())
 
     def test_rejeita_state_invalido_ou_codigo_ausente_sem_http(self):
-        dotenv = DotenvMock()
-        http = HttpMock({"access_token": ACCESS_TOKEN})
-        troca = self.carregar_troca(http, dotenv)
-
-        sucesso, codigo = troca["extrair_codigo_autorizacao"](
-            f"{REDIRECT_URI}?code={CODIGO}&state={STATE}",
-            STATE,
-        )
-        self.assertTrue(sucesso)
-        self.assertEqual(codigo, CODIGO)
-
-        with self.ambiente():
-            sucesso, mensagem = troca["trocar_token"](
-                f"{REDIRECT_URI}?code={CODIGO}&state=state-diferente",
-                VERIFIER,
-                STATE,
-            )
-            self.assertFalse(sucesso)
-            self.assertIn("state recebido", mensagem)
-
-            sucesso, mensagem = troca["trocar_token"](
-                f"{REDIRECT_URI}?state={STATE}",
-                VERIFIER,
-                STATE,
-            )
-            self.assertFalse(sucesso)
-            self.assertIn("parâmetro code", mensagem)
-
-        self.assertEqual(http.chamadas, [])
-        self.assertEqual(dotenv.escritas, [])
-        self.assertEqual(dotenv.carregamentos, 0)
+        for retorno in ("https://mock.invalid/callback?code=ficticio&state=errado",
+                        "https://mock.invalid/callback?state=state-ficticio"):
+            resultado = self.f.trocar.trocar_token(retorno, "v" * 64, "state-ficticio",
+                caminho_config=self.f.config, transporte=self.f.transporte)
+            self.assertFalse(resultado[0])
+        self.assertEqual(self.f.chamadas, [])
+        self.assertEqual(self.f.config.read_bytes(), self.f.anterior)
 
     def test_rejeita_codigo_invalido_retorno_da_api(self):
-        dotenv = DotenvMock()
-        http = HttpMock({"error": "invalid_grant"}, status_code=400)
-        troca = self.carregar_troca(http, dotenv)
-
-        with self.ambiente():
-            sucesso, mensagem = troca["trocar_token"](
-                f"{REDIRECT_URI}?code={CODIGO}&state={STATE}",
-                VERIFIER,
-                STATE,
-            )
-
-        self.assertFalse(sucesso)
-        self.assertIn("invalid_grant", mensagem)
-        self.assertEqual(len(http.chamadas), 1)
-        self.assertEqual(dotenv.escritas, [])
+        self.f.status, self.f.dados = 400, {"error": "invalid_grant"}
+        resultado = self.f.trocar.trocar_token(
+            "https://mock.invalid/callback?code=ficticio&state=state-ficticio", "v" * 64,
+            "state-ficticio", caminho_config=self.f.config, transporte=self.f.transporte)
+        self.assertEqual(resultado, (False, "codigo_oauth_rejeitado"))
+        self.assertEqual(len(self.f.chamadas), 1)
+        self.assertEqual(self.f.config.read_bytes(), self.f.anterior)
 
     def test_trata_timeout_falha_http_e_json_invalido(self):
-        cenarios = [
-            (
-                HttpMock(erro=HttpMock.TimeoutException("timeout")),
-                "Timeout",
-            ),
-            (
-                HttpMock(erro=HttpMock.RequestError("rede indisponível")),
-                "Erro de conexão",
-            ),
-            (HttpMock(json_invalido=True), "JSON inválido"),
-        ]
-
-        for http, trecho in cenarios:
-            with self.subTest(trecho=trecho):
-                dotenv = DotenvMock()
-                troca = self.carregar_troca(http, dotenv)
-
-                with self.ambiente():
-                    sucesso, mensagem = troca["trocar_token"](
-                        f"{REDIRECT_URI}?code={CODIGO}&state={STATE}",
-                        VERIFIER,
-                        STATE,
-                    )
-
-                self.assertFalse(sucesso)
-                self.assertIn(trecho, mensagem)
-                self.assertEqual(dotenv.escritas, [])
+        for indice, falha in enumerate(("timeout", "conexao", "json")):
+            caminho = self.f.raiz / f"pkce-{indice}.fixture"
+            caminho.write_bytes(self.f.anterior)
+            def responder(pedido):
+                if falha == "timeout": raise httpx.ReadTimeout("ficticio")
+                if falha == "conexao": raise httpx.ConnectError("ficticio")
+                return httpx.Response(200, content=b"nao-json", request=pedido)
+            resultado = self.f.trocar.trocar_token(
+                "https://mock.invalid/callback?code=ficticio&state=state-ficticio", "v" * 64,
+                "state-ficticio", caminho_config=caminho, transporte=httpx.MockTransport(responder))
+            self.assertFalse(resultado[0])
+            self.assertIn("reconciliacao_obrigatoria", resultado[1])
+            self.assertEqual(caminho.read_bytes(), self.f.anterior)
 
     def test_importacao_nao_inicia_oauth(self):
-        dotenv = DotenvMock()
-        http = HttpMock()
-        troca = self.carregar_troca(http, dotenv)
-        navegador = NavegadorMock()
-        self.carregar_autorizacao(troca["trocar_token"], dotenv, navegador)
-
-        self.assertEqual(http.chamadas, [])
-        self.assertEqual(navegador.urls, [])
-        self.assertEqual(dotenv.escritas, [])
-        self.assertEqual(dotenv.carregamentos, 0)
+        import dotenv
+        with patch.object(dotenv, "load_dotenv", side_effect=AssertionError("Não ler .env")), \
+             patch("httpx.Client", side_effect=AssertionError("Não iniciar HTTP")):
+            for nome in ("renovar_token", "trocar_token", "oauth_mercadolivre"):
+                importlib.reload(sys.modules[nome])
+        self.assertEqual(self.f.chamadas, [])
 
 
 if __name__ == "__main__":

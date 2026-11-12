@@ -126,37 +126,19 @@ class ScriptsManuaisIsoladosTest(unittest.TestCase):
         self.assertEqual(chamadas, ["gemini", "groq"])
 
     def test_trocar_token_so_escreve_quando_chamado(self):
-        dotenv = DotenvMock()
-        http = HttpMock(
-            {
-                "access_token": "access-sintetico",
-                "refresh_token": "refresh-sintetico",
-                "expires_in": 60,
-            }
-        )
-        namespace = carregar(
-            "trocar_token.py",
-            {"dotenv": dotenv, "httpx": http},
-        )
-
-        with patch.dict(
-            os.environ,
-            {
-                "MERCADO_LIVRE_CLIENT_ID": "cliente-sintetico",
-                "MERCADO_LIVRE_CLIENT_SECRET": "segredo-sintetico",
-                "MERCADO_LIVRE_REDIRECT_URI": "https://mock.local/callback",
-            },
-            clear=True,
-        ):
-            sucesso, _ = namespace["trocar_token"](
-                "https://mock.local/callback?code=codigo-sintetico&state=state-sintetico",
-                "verificador-sintetico",
-                "state-sintetico",
-            )
-
-        self.assertTrue(sucesso)
-        self.assertEqual(len(http.chamadas), 1)
-        self.assertEqual(len(dotenv.sets), 2)
+        import test_oauth_seguranca as fixtures
+        fixture = fixtures.OAuthSegurancaTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.assertEqual(fixture.chamadas, [])
+        self.assertEqual(fixture.config.read_bytes(), fixture.anterior)
+        sucesso, codigo = fixture.trocar.trocar_token(
+            "https://mock.invalid/callback?code=codigo-sintetico&state=state-sintetico",
+            "v" * 64, "state-sintetico", caminho_config=fixture.config,
+            transporte=fixture.transporte, agora=lambda: fixture.agora)
+        self.assertTrue(sucesso, codigo)
+        self.assertEqual(len(fixture.chamadas), 1)
+        self.assertIn(fixtures.REFRESH.encode(), fixture.config.read_bytes())
 
     def test_oauth_nao_exibe_segredos_pkce(self):
         dotenv = DotenvMock()

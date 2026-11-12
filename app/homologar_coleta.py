@@ -1,0 +1,195 @@
+"""Entrada explícita do perfil; import não executa radar nem lê configuração.
+
+A CLI supervisiona somente seu worker isolado para encerrar também DNS/I/O
+travados em 60 segundos. O worker não pode criar processos ou abrir bancos.
+"""
+import argparse
+import contextlib
+import getpass
+import hmac
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import time
+import warnings
+
+
+def executar_homologacao(termo, token, *, max_produtos=1, max_ofertas=3,
+                         transporte=None, relogio=None, verificar_evidencias=False, evidencias_publicas=False):
+    """Núcleo isolado, com injeção de transporte/relógio para testes offline.
+
+    Para rede real, usar exclusivamente a CLI supervisionada abaixo.
+    """
+    from perfil_coleta import PerfilColeta, InterromperColeta, ViolacaoColeta
+    opcoes = dict(max_produtos=max_produtos, max_ofertas=max_ofertas, transporte=transporte,
+                  verificar_evidencias=verificar_evidencias, evidencias_publicas=evidencias_publicas)
+    if relogio is not None: opcoes["relogio"] = relogio
+    perfil = PerfilColeta(termo, token, **opcoes)
+    try:
+        with perfil, contextlib.redirect_stdout(io.StringIO()):
+            perfil.etapa = "importacao_radar"
+            radar = importlib.import_module("radar_mercadolivrre")
+            perfil.etapa = "execucao_radar"
+            radar.executar_radar(homologacao=perfil)
+            if verificar_evidencias or evidencias_publicas:
+                perfil.coletar_evidencias()
+            perfil.restante()
+    except (InterromperColeta, ViolacaoColeta):
+        pass
+    except KeyboardInterrupt:
+        perfil.motivo = "interrompida_pelo_operador"
+    except Exception:
+        perfil.motivo = perfil.motivo or ("inicializacao_perfil_falhou"
+            if perfil.etapa == "inicializacao_perfil" else "coleta_falha_interna")
+    return perfil.resumo()
+
+
+def _falha(motivo, *, etapa="supervisao_worker", duracao=None):
+    return dict(perfil="homologacao_coleta", sucesso=False, estado="interrompida",
+                motivo=motivo, etapa=etapa, http_status=None, endpoint=None, erro_provedor=None,
+                requisicoes=None, duracao_segundos=duracao, ofertas=[],
+                persistencia=False, publicacao=False, ia=False, carryover=False)
+
+
+def _encerrar_worker(processo):
+    try:
+        processo.kill()
+    except Exception:
+        pass  # Pode ter terminado entre a falha e kill(). Confirmar abaixo.
+    try:
+        processo.communicate(timeout=5)
+        return type(processo.returncode) is int
+    except Exception:
+        return False
+
+
+def _supervisionar(args, token, *, criar_processo=None):
+    inicio = time.monotonic()
+    def falhar(motivo, etapa="comunicacao_worker"):
+        return _falha(motivo, etapa=etapa, duracao=round(max(0, time.monotonic() - inicio), 3))
+    # Nenhum token em argv, arquivo ou ambiente do filho. Só pipe anônimo.
+    try:
+        nonce = secrets.token_hex(32)
+        ambiente = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP"}}
+        ambiente.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", PYTHON_DOTENV_DISABLED="1",
+                        BOT_HOMOLOG_NONCE=nonce)
+        comando = [sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve()),
+                   "--homologacao", "--worker-isolado", "--termo", args.termo,
+                   "--max-produtos", str(args.max_produtos), "--max-ofertas", str(args.max_ofertas)]
+        if getattr(args, "verificar_evidencias", False): comando.append("--verificar-evidencias")
+        if getattr(args, "evidencias_publicas", False): comando.append("--evidencias-publicas")
+        opcoes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                      text=True, encoding="utf-8", env=ambiente, shell=False)
+        if os.name == "nt": opcoes["creationflags"] = subprocess.CREATE_NO_WINDOW
+        pacote = json.dumps(dict(nonce=nonce, token=token))
+        processo = (criar_processo or subprocess.Popen)(comando, **opcoes)
+    except OSError:
+        return falhar("supervisor_indisponivel", "supervisao_worker")
+    except Exception:
+        return falhar("supervisor_configuracao_falhou", "supervisao_worker")
+    try:
+        saida, _ = processo.communicate(pacote, timeout=60)
+    except subprocess.TimeoutExpired:
+        encerrado = _encerrar_worker(processo)
+        return falhar("prazo_global_excedido" if encerrado else "worker_encerramento_nao_confirmado", "supervisao_worker")
+    except KeyboardInterrupt:
+        encerrado = _encerrar_worker(processo)
+        return falhar("interrompida_pelo_operador" if encerrado else "worker_encerramento_nao_confirmado", "supervisao_worker")
+    except Exception:
+        encerrado = _encerrar_worker(processo)
+        return falhar("worker_comunicacao_falhou" if encerrado else "worker_encerramento_nao_confirmado")
+    if processo.returncode not in (0, 2) or not isinstance(saida, str) or len(saida) > 65536:
+        return falhar("worker_nao_confirmou_resultado")
+    try:
+        resultado = json.loads(saida)
+        if not isinstance(resultado, dict) or resultado.get("perfil") != "homologacao_coleta":
+            raise ValueError()
+        if token in json.dumps(resultado): raise ValueError()
+        if type(resultado.get("sucesso")) is not bool: raise ValueError()
+        if resultado["sucesso"] != (processo.returncode == 0): raise ValueError()
+        return resultado
+    except (ValueError, TypeError, RecursionError):
+        return falhar("worker_nao_confirmou_resultado")
+
+
+def main(argv=None):
+    from perfil_coleta import ConfiguracaoColetaInvalida, PerfilColeta, carregar_objeto_restrito
+    parser = argparse.ArgumentParser(description="Coleta limitada Mercado Livre, sem persistência ou publicação.")
+    parser.add_argument("--homologacao", action="store_true", required=True)
+    parser.add_argument("--termo", required=True)
+    parser.add_argument("--max-produtos", type=int, choices=range(1, 4), default=1)
+    parser.add_argument("--max-ofertas", type=int, choices=range(1, 4), default=3)
+    evidencias = parser.add_mutually_exclusive_group()
+    evidencias.add_argument("--verificar-evidencias", action="store_true",
+                           help="Consulta anúncios e vendedores do lote capturado, sob o mesmo orçamento.")
+    evidencias.add_argument("--evidencias-publicas", action="store_true",
+                           help="Consulta somente vendedores do lote; não consulta /items nem comprova estoque/variação.")
+    parser.add_argument("--worker-isolado", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.worker_isolado:
+        nonce = os.environ.pop("BOT_HOMOLOG_NONCE", "")
+        if not nonce or sys.stdin.isatty():
+            print(json.dumps(_falha("worker_sem_supervisor", etapa="recepcao_worker")))
+            return 2
+        if len(nonce) != 64 or any(c not in "0123456789abcdef" for c in nonce):
+            print(json.dumps(_falha("worker_nonce_invalido", etapa="recepcao_worker")))
+            return 2
+        etapa_worker = "recepcao_worker"
+        try:
+            pacote = carregar_objeto_restrito(sys.stdin.read(16385), 16384)
+            if pacote is None or set(pacote) != {"nonce", "token"}:
+                resultado = _falha("worker_pacote_invalido", etapa="recepcao_worker")
+            elif (not isinstance(pacote["nonce"], str) or not pacote["nonce"].isascii()
+                    or not hmac.compare_digest(pacote["nonce"], nonce)):
+                resultado = _falha("worker_nonce_invalido", etapa="recepcao_worker")
+            else:
+                etapa_worker = "execucao_worker"
+                resultado = executar_homologacao(args.termo, pacote["token"],
+                    max_produtos=args.max_produtos, max_ofertas=args.max_ofertas,
+                    verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas)
+        except ConfiguracaoColetaInvalida as erro:
+            resultado = _falha(erro.codigo, etapa=erro.etapa)
+        except Exception:
+            resultado = _falha("worker_comunicacao_falhou" if etapa_worker == "recepcao_worker"
+                               else "worker_execucao_falhou", etapa=etapa_worker)
+    else:
+        if not sys.stdin.isatty():
+            print(json.dumps(_falha("token_exige_terminal_protegido", etapa="entrada_token")))
+            return 2
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                token = getpass.getpass("Token temporário do Mercado Livre (não será salvo): ")
+        except EOFError:
+            resultado = _falha("terminal_entrada_encerrada", etapa="entrada_token")
+        except KeyboardInterrupt:
+            resultado = _falha("interrompida_pelo_operador", etapa="entrada_token")
+        except Exception:
+            resultado = _falha("terminal_protegido_falhou", etapa="entrada_token")
+        else:
+            try:
+                # Mesma validação anterior, antes de iniciar o worker.
+                PerfilColeta(args.termo, token, max_produtos=args.max_produtos, max_ofertas=args.max_ofertas,
+                             verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas)
+            except ConfiguracaoColetaInvalida as erro:
+                resultado = _falha(erro.codigo, etapa=erro.etapa)
+            except KeyboardInterrupt:
+                resultado = _falha("interrompida_pelo_operador", etapa="configuracao_perfil")
+            except Exception:
+                resultado = _falha("perfil_configuracao_falhou", etapa="configuracao_perfil")
+            else:
+                try:
+                    resultado = _supervisionar(args, token)
+                except KeyboardInterrupt:
+                    resultado = _falha("interrompida_pelo_operador", etapa="supervisao_worker")
+    print(json.dumps(resultado, ensure_ascii=False, allow_nan=False))
+    return 0 if resultado["sucesso"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

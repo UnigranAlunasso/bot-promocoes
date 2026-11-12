@@ -3,6 +3,12 @@
 .env.*
 !.env.example
 
+# Estado e recuperacao OAuth (nunca versionar)
+*.oauth.lock
+*.oauth.estado.json
+*.oauth.recuperacao
+.tmp_oauth_*
+
 # Python
 .venv/
 venv/

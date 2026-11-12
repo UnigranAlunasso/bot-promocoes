@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import test_migracao_contratos as contratos
+from suporte_publicacao_isolada import preparar_oauth_isolado
 
 
 class SegurancaPublicacaoTest(unittest.TestCase):
@@ -276,9 +277,10 @@ class SegurancaPublicacaoTest(unittest.TestCase):
              patch.object(self.s, "_terminal_interativo", return_value=True), \
              patch("builtins.input", return_value="PUBLICAR"), \
              contextlib.redirect_stdout(io.StringIO()):
-            self.t.importar_consumidor("desempenho", caminho)
-            telegram = self.t.importar_consumidor("publicador_telegram", caminho)
-            yield telegram, caminho, antigas.MENSAGEM
+            with preparar_oauth_isolado(caminho.parent):
+                self.t.importar_consumidor("desempenho", caminho)
+                telegram = self.t.importar_consumidor("publicador_telegram", caminho)
+                yield telegram, caminho, antigas.MENSAGEM
 
     def test_risco_conhecido_bloqueia_antes_de_qualquer_http(self):
         for modo in ("DELETE", "WAL"):

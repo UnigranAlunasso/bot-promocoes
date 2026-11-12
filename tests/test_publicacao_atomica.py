@@ -12,7 +12,7 @@ import unittest
 
 from pathlib import Path
 from unittest.mock import patch
-from suporte_publicacao_isolada import instalar_barreira, resposta_ml_publicacao_legada
+from suporte_publicacao_isolada import instalar_barreira, resposta_ml_publicacao_legada, preparar_oauth_isolado
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -179,6 +179,7 @@ class PublicacaoAtomicaTest(unittest.TestCase):
         )
         self.modulos_falsos.start()
         self.addCleanup(self.modulos_falsos.stop)
+        self.addCleanup(preparar_oauth_isolado(self.temporario.name).close)
 
         self.seguranca = importlib.import_module("seguranca_publicacao")
         self.seguranca.CAMINHO_BANCO = self.banco
