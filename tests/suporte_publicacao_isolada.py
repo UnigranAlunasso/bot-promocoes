@@ -12,6 +12,10 @@ import subprocess
 import sys
 import types
 import importlib
+import copy
+from datetime import datetime, timedelta, timezone
+import re
+import tempfile
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
@@ -19,6 +23,56 @@ import httpx as httpx_instalado
 from dotenv import parser as parser_dotenv_instalado
 
 _SYSTEMROOT = os.environ.get("SystemRoot")
+
+
+def preparar_comercial_isolado(caminho, ofertas=None):
+    """Fornecedor falso de fatos completos; o validador de produção continua real.
+
+    Somente testes em temporários podem instalá-lo. Nunca é importado pelo bot.
+    Os fatos são congelados no fixture, independentes de alterações posteriores
+    na fila; não há aprovação sintética configurável na aplicação.
+    """
+    caminho = Path(caminho).resolve()
+    if not caminho.is_relative_to(Path(tempfile.gettempdir()).resolve()):
+        raise AssertionError("Fornecedor sintético exige caminho temporário")
+    pilha = contextlib.ExitStack()
+    with patch.object(sys, "path", [str(Path(__file__).resolve().parent.parent / "app"), *sys.path]):
+        comercial = importlib.import_module("validacao_comercial")
+    if ofertas is None:
+        ofertas = []
+        if caminho.is_file():
+            try:
+                with contextlib.closing(sqlite3.connect(caminho.as_uri() + "?mode=ro", uri=True)) as con:
+                    ofertas = [dict(product_id=r[0], item_id=r[1], produto=r[2], preco=r[3]) for r in
+                        con.execute("SELECT product_id,item_id,produto,preco FROM fila_publicacao")]
+            except sqlite3.Error:
+                pass  # Não cria/migra banco para completar um fixture incompleto.
+    agora = datetime.now(timezone.utc)
+    registros = {}
+    for entrada in ofertas:
+        product_id, item_id, preco = entrada.get("product_id"), entrada.get("item_id"), entrada.get("preco")
+        if (not all(isinstance(v, str) and re.fullmatch(r"MLB[0-9]+", v) for v in (product_id, item_id))
+                or type(preco) not in (int, float) or preco <= 0):
+            continue
+        vendedor = entrada.get("vendedor", 100)
+        oferta = dict(product_id=product_id, item_id=item_id, vendedor=vendedor, preco=preco, moeda="BRL",
+            nome=entrada.get("produto") or "Produto exclusivamente sintético", observado_em=agora.isoformat(),
+            variacao={"id": None}, url=f"https://www.mercadolivre.com.br/p/{product_id}?wid={item_id}")
+        def prova(fonte, dados):
+            return dict(verificado=True, fonte=fonte, consultado_em=agora.isoformat(), dados=dados)
+        provas = dict(
+            item=prova("items", dict(id=item_id, catalog_product_id=product_id, seller_id=vendedor,
+                price=preco, currency_id="BRL", status="active", available_quantity=5, variations=[])),
+            vendedor=prova("users", dict(id=vendedor, status={"site_status": "active"},
+                seller_reputation={"level_id": "5_green"})),
+            historico=prova("offers", dict(observacoes=[dict(item_id=item_id, product_id=product_id,
+                seller_id=vendedor, variation_id=None, currency_id="BRL", price=preco * fator,
+                observado_em=(agora - timedelta(days=dias)).isoformat()) for dias, fator in ((7, 2.2), (2, 2))])))
+        registros[(product_id, item_id)] = dict(oferta=oferta, evidencias=provas)
+    pilha.registros = registros
+    pilha.enter_context(patch.object(comercial, "obter_evidencias_confiaveis",
+        side_effect=lambda product_id, item_id: copy.deepcopy(registros.get((product_id, item_id)))))
+    return pilha
 
 
 def preparar_oauth_isolado(pasta):
@@ -53,6 +107,7 @@ def preparar_oauth_isolado(pasta):
     pilha.enter_context(patch.object(renovar, "ENV_PATH", caminho))
     pilha.enter_context(patch.object(cofre, "httpx", httpx_instalado))
     pilha.enter_context(patch.object(cofre, "requisicao", requisicao_isolada))
+    pilha.callback(preparar_comercial_isolado(os.environ["BOT_PROMOCOES_CAMINHO_BANCO"]).close)
     return pilha
 
 
@@ -149,13 +204,14 @@ def instalar_barreira(pasta, *, permitir_filhos=False):
         # herdar credenciais, PATH, tokens ou o restante do ambiente real.
         if _SYSTEMROOT:
             ambiente.setdefault("SystemRoot", _SYSTEMROOT)
-        ambiente.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+        ambiente.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", TEMP=str(raiz), TMP=str(raiz))
         kw["env"] = ambiente
         kw.setdefault("cwd", str(raiz))
         testes = str(Path(__file__).resolve().parent)
         bootstrap = (f"import sys; sys.path.insert(0, {testes!r}); "
-                     "from suporte_publicacao_isolada import instalar_barreira; "
-                     f"_barreira = instalar_barreira({str(raiz)!r})\n")
+                     "from suporte_publicacao_isolada import instalar_barreira, preparar_comercial_isolado; "
+                     f"_barreira = instalar_barreira({str(raiz)!r}); "
+                     f"_comercial = preparar_comercial_isolado({ambiente['BOT_PROMOCOES_CAMINHO_BANCO']!r})\n")
         comando = [*args[:3], bootstrap + args[3], *args[4:]]
         controlado[0] = True
         try:

@@ -72,7 +72,11 @@ retenção ou dados históricos:
   Reputações `1_red`/`2_orange` e conta inativa/bloqueada/suspensa são risco;
   `real_level=red/orange` também indica risco, mesmo sob proteção com nível
   aparente verde. Nível real presente e desconhecido não confirma confiança;
-  demais níveis desconhecidos ou não cobertos exigem verificação. Esse é um
+  níveis `3_yellow`/`4_light_green` são conhecidos, mas não atendem à política
+  `5_green`: recebem `reputacao_fora_da_politica`. Nível real `yellow` também
+  recebe esse motivo, preservando seu bloqueio anterior. Identidade, situação
+  ou reputação ausentes/desconhecidas/desatualizadas continuam com
+  `vendedor_nao_verificado`; ambos os motivos podem coexistir. Esse é um
   critério local restritivo, não garantia de ausência de fraude.
 - Pelo menos dois dias distintos de preços do mesmo anúncio, produto, vendedor
   e variação, com intervalo mínimo de 24 horas, nos 30 dias anteriores à
@@ -91,6 +95,12 @@ divergência, falta de disponibilidade, risco reconhecido, duplicidade ou ausên
 de queda em histórico suficiente). `PENDENTE_VERIFICACAO` indica evidência
 ausente, antiga, desconhecida ou insuficiente. Somente sem esses problemas o
 resultado é `ELEGIVEL_PARA_APROVACAO`, com `pode_solicitar_aprovacao=True`.
+
+O diagnóstico de reputação não muda a elegibilidade: nível conhecido fora da
+política continua `PENDENTE_VERIFICACAO`, sem transformar essa observação em
+snapshot comercialmente verificado. Risco reconhecido ou inatividade continuam
+`REJEITADA`. O projetor já conservava `4_light_green`; a distinção é feita no
+validador puro, sem novas consultas.
 
 Todos os resultados mantêm `aprovacao_humana=False` e
 `publicacao_autorizada=False`. Percentual histórico só é retornado quando o
@@ -119,6 +129,26 @@ preço anterior ausentes. Histórico e deduplicação precisam de snapshots
 confiáveis obtidos de forma autorizada em etapa futura. Enquanto faltarem essas
 evidências, não transformar oferta observada em promoção aprovada. Nenhum
 armazenamento operacional ou coletor recorrente foi implementado nesta etapa.
+
+Para complementar uma oferta `5_green`, os dados públicos atuais permitem
+identificação e triagem preliminar: catálogo associa produto/anúncio/vendedor
+e informa preço/moeda; eventuais status, quantidades e IDs de variação são
+indícios. `status.site_status=active` em `/users/{id}` descreve a conta, não
+disponibilidade do anúncio. Quantidade referencial não prova estoque real;
+nome/cor no título ou um ID de variação isolado não provam a seleção e seu preço.
+Não foi inspecionado nenhum payload operacional nesta revisão.
+
+Entre as rotas já homologadas, não há comprovação de uma fonte que complete
+estoque e variação sob os critérios atuais. O menor próximo passo é confirmar
+com o Mercado Livre qual consulta de detalhes está autorizada para a aplicação
+e quais campos ela pode fornecer; dados privados podem exigir consentimento
+do proprietário. Depois dessa confirmação e de nova autorização do usuário,
+avaliar uma única consulta do anúncio prioritário. Busca por vendedor ou bulk
+documentados não garantem esse acesso e não serão tentados após 403. Nenhuma
+rota nova foi implementada. Ainda serão necessários histórico comercialmente
+verificado em dois dias/24 horas, deduplicação e evidências atuais antes de
+elegibilidade; mensagem, destino, afiliado e aprovação específica pertencem à
+etapa posterior de publicação, que continua bloqueada.
 
 ## Observações históricas offline
 
@@ -251,6 +281,39 @@ os critérios de dois dias/24 horas e as demais travas continuam nas funções
 históricas existentes. Histórico insuficiente mantém `PENDENTE_VERIFICACAO`.
 Nenhuma gravação concede aprovação, publicação ou republicação.
 
+## Formação do primeiro histórico confiável
+
+Não é necessário ter uma promoção elegível para começar o histórico. O
+snapshot pode ser `COMERCIAL_VERIFICADO` sem histórico e sem entrada na fila,
+desde que existam provas atuais e confiáveis do anúncio, preço, vendedor,
+estoque e ausência de variação no perfil reconhecido. Na falta dessas provas,
+salvar uma captura não a transforma em evidência: permanece `OBSERVADO`.
+
+Para uma única identidade (anúncio, produto, vendedor, variação e BRL):
+
+1. Registrar a primeira captura verificada no instante real da consulta, em UTC.
+2. Registrar outra captura verificada em outro dia UTC, pelo menos 24 horas
+   depois. Preços iguais também devem ser preservados. Reprocessar a mesma
+   captura conserva seu timestamp e não cria um novo dia de histórico.
+3. Em uma consulta posterior às duas, verificar novamente todos os dados atuais.
+   O preço atual deve ser inferior ao menor preço histórico comparável dos
+   últimos 30 dias. A captura atual não pode contar como uma das duas anteriores.
+4. Mesmo com queda comprovada, ainda exigir deduplicação, afiliado validado,
+   mensagem/destino e aprovação humana específica. A comparação não autoriza envio.
+
+O ensaio sintético em `test_persistencia_observacoes.py` demonstra a reabertura
+do SQLite temporário, a rejeição do intervalo de 23h59m59s e a aceitação de
+24h, sem usar a fila. Um snapshot verificado de outro vendedor não completa
+esse histórico. Provas atuais ausentes continuam bloqueando a oferta mesmo
+quando o histórico já é suficiente.
+
+O armazenamento atual continua restrito a testes temporários. Para acumular
+capturas reais será necessário revisar e autorizar um destino durável separado
+do banco operacional e ligar uma fonte confiável de evidências. O perfil de
+homologação permanece sem persistência; `obter_evidencias_confiaveis` continua
+sem fornecedor operacional. Linhas antigas de `offers`, JSON declarado pelo
+usuário, confirmação visual de preço e dias simulados não preenchem essa lacuna.
+
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_persistencia_observacoes.py -v
 ```
@@ -260,3 +323,130 @@ seu contrato de armazenamento, a aquisição autorizada das evidências e a
 integração explícita após as barreiras de coleta. O perfil de homologação
 continua proibindo SQLite; não foi enfraquecido. Enquanto o detalhe de terceiros
 retornar 403, faltam provas para converter esses preços em evidência comercial.
+
+## Trava obrigatória no fluxo operacional
+
+`validacao_comercial` usa o mesmo `avaliar_oferta_coletada`; não há segunda
+política de elegibilidade. Uma fonte interna confiável deve entregar oferta
+normalizada e evidências separadas. Atualmente essa fonte não está habilitada:
+retorna `None`, bloqueando a operação. Campos livres da oferta, resultado de
+ranking, status da fila ou variáveis de ambiente não concedem elegibilidade.
+
+A trava é aplicada antes da admissão na fila, revalidação, geração/registro de
+afiliado e mensagem e nas etapas de autorização e transporte da publicação.
+Revalidação na transação usa a conexão do chamador, sem `commit` ou `rollback`
+próprios. Identidade/preço precisam corresponder à fila e a deduplicação é
+apurada no banco, ignorando somente a própria linha em revalidações.
+
+Os fatos comerciais são vinculados ao token da reserva, além da aprovação
+existente de mensagem, canal e destino. Contexto alterado ou vencido bloqueia;
+reconsultas dos mesmos fatos podem renovar a evidência sem mudar a aprovação.
+O vínculo é somente em memória, expira em 15 minutos e não sobrevive a reinício;
+não habilita reutilização de reservas antigas. Não há migração, reparo de dados
+ou alteração de retenção. A confirmação de recibos e a reconciliação após um
+envio continuam preservadas, mesmo se a evidência vencer depois do transporte.
+
+Somente fixtures temporários substituem a fonte por provas fictícias. Para
+ativação real ainda faltam aquisição autorizada de estoque/variação, reputação
+atual e histórico comercial comparável, além de homologação de afiliado e canal
+e autorização humana específica. Nada nesta integração libera publicação real.
+
+## Junção interna de coleta, provas e histórico
+
+`persistencia_observacoes.preparar_pacote_comercial` (método do repositório)
+recebe uma oferta normalizada e as projeções de anúncio/vendedor fornecidas por
+um chamador confiável. Guarda a captura e devolve o formato `oferta/evidencias`
+consumido pela trava comercial existente. Não é importador de JSON externo,
+não instala `obter_evidencias_confiaveis` e não concede aprovação ou publicação.
+
+O processamento ocorre **depois de sair do perfil HTTP**. Uma chamada durante
+um perfil ativo é bloqueada antes de executar SQL, mesmo se a conexão já estava
+aberta. O perfil de homologação continua proibindo SQLite e continua retornando
+`persistencia=false`; não foi ligada persistência automática à CLI ou ao worker.
+
+O adaptador conserva apenas os campos conhecidos da oferta e as provas atuais
+`item/vendedor`. Histórico e deduplicação fornecidos pelo chamador são ignorados:
+o histórico vem do repositório; a deduplicação continua sendo apurada pela trava
+operacional na própria conexão da fila. O pacote não contém flags de aprovação.
+
+A consulta histórica e a inserção são concluídas em uma transação `BEGIN
+IMMEDIATE`, com rollback em conflito. Reutilizam o mesmo esquema e o mesmo ID
+natural de observação; não há UPDATE/REPLACE ou promoção de grau. O instante do
+preço é o da captura/prova existente, inclusive em replay. A captura atual é
+excluída do histórico anterior mesmo quando já tiver sido persistida, evitando
+usá-la como referência contra ela mesma. As regras de identidade, 24 horas,
+dois dias, janela de 30 dias e menor preço histórico não foram alteradas.
+
+O ensaio com `MockTransport` executa três ciclos com preços fictícios e reabre
+o mesmo SQLite temporário entre eles. Capturas públicas continuam `OBSERVADO`;
+provas completas de um fixture confiável também percorrem o adaptador e a
+trava operacional, sem dispensar a confirmação humana. O diretório continua
+restrito a temporários dedicados: falta revisar um destino durável explícito
+para uso real. Não foi aberto nem migrado qualquer banco operacional.
+
+## Escopo do estoque e recursos oficiais
+
+Um HTTP 200 significa que a resposta chegou pela rota controlada; não comprova
+que a quantidade retornada representa estoque detalhado autorizado. O perfil
+não verifica a identidade do proprietário do token. Por isso suas provas de
+anúncio agora incluem `estoque_verificado=false`, definido pela aplicação e
+nunca por um campo devolvido pela API. O número informado continua disponível
+para diagnóstico; não basta para criar um snapshot `COMERCIAL_VERIFICADO`.
+
+A triagem respeita um marcador de escopo explicitamente ausente de comprovação,
+inclusive valores desconhecidos ou tipos incorretos. Flags na própria oferta
+não o sobrepõem. O contrato dos fornecedores confiáveis anteriores, sem esse
+novo marcador, foi preservado; isso não autoriza aceitar JSON de terceiros como
+prova. Nenhum argumento/variável de ambiente permite declarar estoque verificado.
+Até existir aquisição com escopo legitimamente comprovado, o perfil permanece
+pendente mesmo com quantidade positiva. Não foi criada consulta de propriedade
+do token nem uma permissão fictícia para completá-la.
+
+Documentação pública oficial consultada com autorização, sem chamadas à API:
+
+- [Itens e buscas](https://developers.mercadolivre.com.br/pt_br/itens-e-buscas)
+  documenta `/items/bulk?ids=`, `status_code` por elemento e seleção com `body.`;
+  também alerta para 401/403 e quantidades públicas referenciais. A rota em lote
+  é uma forma de consulta, não uma autorização para superar o acesso negado.
+- [Publicar produtos](https://developers.mercadolivre.com.br/pt_br/autenticacao-e-autorizacao/publicacao-de-produtos)
+  descreve `/items/{id}` e a restrição de `available_quantity` ao token do
+  proprietário. Esse escopo não foi confirmado para a aplicação real.
+- [Consulta de usuários](https://developers.mercadolivre.com.br/en_us/queries-about-the-user)
+  documenta `/users/{seller_id}` para informação pública; reputação pode faltar.
+- [Variações](https://developers.mercadolivre.com.br/pt_br/descricao-de-produtos/variacoes)
+  documenta `/items/{id}/variations` e a seleção por ID. O perfil atual mantém
+  seleção ambígua pendente e aceita apenas ausência de variações comprovada.
+- [Erro 403](https://developers.mercadolivre.com.br/pt_br/autenticacao-e-autorizacao/erro-403)
+  lista causas de permissão/contexto. `access_denied` sozinho não identifica
+  qual delas ocorreu na tentativa anterior.
+
+O radar já usa `/products/{product_id}` e `/products/{product_id}/items` para
+produto e anúncios associados, sem tratá-los como prova de estoque ou desconto.
+Não foi habilitada rota nova. Em particular, `/items/bulk` continua bloqueado,
+sem fallback, retry, scraping ou consulta posterior a um 403.
+
+## Próximo teste real possível com a entrada existente
+
+Primeiro confirmar pelo DevCenter/suporte que a aplicação tem acesso legítimo
+ao recurso e ao escopo necessário, inclusive de terceiros quando aplicável.
+Não repetir a negativa apenas esperando que bulk contorne as permissões.
+Depois disso e de autorização separada, executar **uma única vez** na raiz:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B app\homologar_coleta.py --homologacao --termo "rtx 5060" --max-produtos 1 --max-ofertas 1 --verificar-evidencias
+```
+
+O usuário fornece o token privadamente no prompt mascarado; não carregar `.env`,
+não colocar token em argumentos, arquivos, ambiente ou chat. O modo existente
+seleciona um candidato pela pesquisa, não fixa o anúncio previamente observado;
+conferir os IDs retornados antes de considerar qualquer continuidade. Uma
+execução bem-sucedida do caminho atual faz cinco GETs de coleta e até dois de
+evidências (anúncio/vendedor), sob os limites globais de 12 GETs e 60 segundos.
+
+Inspecionar apenas o resumo sanitizado: IDs de anúncio/produto/vendedor,
+preço/moeda, situação, presença/ausência de quantidade e variações, reputação,
+HTTP e motivos. Não exibir corpos completos, headers ou autenticação. Um 401,
+403, 429, timeout ou resposta incompatível encerra a execução, sem retry ou
+alternativa. Nenhuma captura é gravada por esse comando; nenhum envio é feito.
+Um 200 ainda não comprova o escopo do estoque, e a promoção continuará pendente
+sem histórico verificado. Esse teste homologa acesso/formato, não aprovação.

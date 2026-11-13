@@ -1,4 +1,5 @@
 import os
+from validacao_comercial import validar_fila as validar_fila_comercial
 from ofertas_catalogo import filtrar_ofertas_catalogo, validar_detalhes_item_catalogo
 import sqlite3
 from pathlib import Path
@@ -452,6 +453,10 @@ def revalidar_fila(
     fila_id
 ):
     garantir_colunas()
+
+    elegivel, motivo, _ = validar_fila_comercial(CAMINHO_BANCO, fila_id)
+    if not elegivel:
+        return {"sucesso": False, "oferta_valida": False, "motivo": motivo}
 
     promocao = buscar_promocao(
         fila_id

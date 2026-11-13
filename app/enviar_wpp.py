@@ -2026,6 +2026,8 @@ def enviar_mensagem_preparada(
         GRUPO_AUTORIZADO,
         token_reserva,
         bloqueio,
+        mensagem=mensagem,
+        consumir=True,
     )
     if not autorizado:
         return False, motivo

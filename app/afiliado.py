@@ -10,9 +10,8 @@ import sqlite3
 import struct
 import subprocess
 import time
-from html import unescape as html_unescape
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlencode, urlparse, urlunparse
+from urllib.parse import urlparse
 
 import httpx
 from dotenv import load_dotenv
@@ -20,6 +19,12 @@ from dotenv import load_dotenv
 from revalidar_oferta import revalidar_fila
 from caminhos import resolver_caminho_banco
 from seguranca_publicacao import garantir_seguranca_operacional
+from links_afiliado import (
+    normalizar_ml_id, host_mercado_livre, url_social_ml, normalizar_url,
+    sanitizar_url, classificar_url_ml, montar_pagina_produto, validar_origin_url_afiliado,
+    link_afiliado_valido as _validar_estrutura_link,
+    validar_resposta_gerador_afiliado as _validar_dados_gerador,
+)
 
 
 # ============================================================
@@ -55,10 +60,6 @@ MERCADO_LIVRE_AFILIADO_TAG = os.getenv(
 # UTILITÁRIOS
 # ============================================================
 
-def normalizar_ml_id(valor):
-    valor = str(valor or "").strip().upper()
-    achado = re.fullmatch(r"MLB[-_]?(\d+)", valor)
-    return f"MLB{achado.group(1)}" if achado else None
 
 
 def formatar_preco(valor):
@@ -79,87 +80,12 @@ def formatar_preco(valor):
     return f"R$ {texto}"
 
 
-def host_mercado_livre(host):
-    host = (host or "").lower().rstrip(".")
-    return (
-        host == "mercadolivre.com.br"
-        or host.endswith(".mercadolivre.com.br")
-    )
 
 
-def url_social_ml(url):
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return False
-
-    if not host_mercado_livre(parsed.hostname):
-        return False
-
-    path = unquote(parsed.path or "").lower()
-    return path == "/social" or path.startswith("/social/")
 
 
-def normalizar_url(valor):
-    if not valor:
-        return None
-
-    valor = html_unescape(str(valor).strip().strip("\"'"))
-    valor = (
-        valor
-        .replace(r"\/", "/")
-        .replace(r"\u002F", "/")
-        .replace(r"\u002f", "/")
-        .replace(r"\u003A", ":")
-        .replace(r"\u003a", ":")
-        .replace(r"\u0026", "&")
-    )
-
-    if valor.startswith("//"):
-        valor = "https:" + valor
-
-    try:
-        parsed = urlparse(valor)
-    except Exception:
-        return None
-
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return None
-
-    return valor
 
 
-def sanitizar_url(url):
-    """Remove tracking e mantém somente parâmetros usados como prova."""
-    if not url:
-        return None
-
-    try:
-        parsed = urlparse(url)
-        qs = parse_qs(parsed.query, keep_blank_values=True)
-
-        manter = {}
-        for chave in (
-            "item_id",
-            "wid",
-            "pdp_filters",
-            "offer_type",
-        ):
-            if chave in qs:
-                manter[chave] = qs[chave]
-
-        query = urlencode(manter, doseq=True)
-
-        return urlunparse((
-            parsed.scheme,
-            parsed.netloc,
-            parsed.path,
-            parsed.params,
-            query,
-            "",
-        ))
-    except Exception:
-        return url
 
 
 # ============================================================
@@ -172,26 +98,7 @@ def dominios_permitidos():
 
 
 def link_afiliado_valido(url):
-    if not url:
-        return False, "Link vazio."
-
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return False, "Não foi possível interpretar o link."
-
-    if parsed.scheme != "https":
-        return False, "O link precisa usar HTTPS."
-
-    host = (parsed.hostname or "").lower()
-
-    if host not in dominios_permitidos():
-        return False, f"Domínio não permitido: {host or '-'}"
-
-    if not parsed.path or parsed.path == "/":
-        return False, "O link não possui caminho válido."
-
-    return True, "OK"
+    return _validar_estrutura_link(url, dominios=dominios_permitidos())
 
 
 # ============================================================
@@ -266,6 +173,10 @@ def registrar_verificacao_link(id_fila, affiliate_url, verificacao, alterar_stat
         cur = con.cursor()
         cur.execute("BEGIN IMMEDIATE")
         garantir_seguranca_operacional(conexao=con)
+        from validacao_comercial import validar_fila
+        if not validar_fila(CAMINHO_BANCO, id_fila, conexao=con)[0]:
+            con.rollback()
+            return False
 
         if alterar_status:
             cur.execute(
@@ -361,119 +272,10 @@ def invalidar_link_existente(id_fila):
 # IDENTIDADE E URL EXATA DA OFERTA
 # ============================================================
 
-def classificar_url_ml(url):
-    """Extrai IDs somente de posições estruturais da URL."""
-    url = normalizar_url(url)
-
-    resultado = {
-        "url": url,
-        "item_ids": set(),
-        "product_ids": set(),
-    }
-
-    if not url:
-        return resultado
-
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return resultado
-
-    if not host_mercado_livre(parsed.hostname):
-        return resultado
-
-    if url_social_ml(url):
-        return resultado
-
-    path = unquote(parsed.path or "")
-
-    m = re.search(r"/p/(MLB\d{5,})(?:/|$)", path, flags=re.IGNORECASE)
-    if m:
-        resultado["product_ids"].add(m.group(1).upper())
-
-    if "/p/" not in path.lower():
-        for m in re.finditer(
-            r"(?:^|/)(MLB[-_]?\d{5,})(?:[-_/]|$)",
-            path,
-            flags=re.IGNORECASE,
-        ):
-            item_id = normalizar_ml_id(m.group(1))
-            if item_id:
-                resultado["item_ids"].add(item_id)
-
-    texto_url = unquote(url)
-
-    for padrao in (
-        r"(?:[?&#]|^)wid=(MLB[-_]?\d{5,})",
-        r"(?:[?&#]|^)item_id=(MLB[-_]?\d{5,})",
-        r"item_id[:=](MLB[-_]?\d{5,})",
-    ):
-        for m in re.finditer(padrao, texto_url, flags=re.IGNORECASE):
-            item_id = normalizar_ml_id(m.group(1))
-            if item_id:
-                resultado["item_ids"].add(item_id)
-
-    return resultado
 
 
-def montar_pagina_produto(product_id, item_id):
-    product_id = normalizar_ml_id(product_id)
-    item_id = normalizar_ml_id(item_id)
-
-    if not product_id or not item_id:
-        return None
-
-    return (
-        "https://www.mercadolivre.com.br/p/"
-        f"{product_id}"
-        f"?pdp_filters=item_id%3A{item_id}"
-        f"&wid={item_id}"
-        "&offer_type=BEST_PRICE"
-    )
 
 
-def validar_origin_url_afiliado(origin_url, product_id_esperado, item_id_esperado):
-    product_id_esperado = normalizar_ml_id(product_id_esperado)
-    item_id_esperado = normalizar_ml_id(item_id_esperado)
-
-    if not product_id_esperado or not item_id_esperado:
-        return False, "Product ID ou Item ID esperado inválido."
-
-    origin_url = normalizar_url(origin_url)
-    if not origin_url:
-        return False, "origin_url inválido."
-
-    cls = classificar_url_ml(origin_url)
-
-    if cls["product_ids"] != {product_id_esperado}:
-        return False, (
-            "origin_url aponta para outro Product ID. "
-            f"Esperado: {product_id_esperado}."
-        )
-
-    if cls["item_ids"] != {item_id_esperado}:
-        return False, (
-            "origin_url aponta para outro Item ID. "
-            f"Esperado: {item_id_esperado}."
-        )
-
-    parsed = urlparse(origin_url)
-    qs = parse_qs(parsed.query, keep_blank_values=True)
-
-    wid = normalizar_ml_id((qs.get("wid") or [None])[0])
-    filtros = unquote((qs.get("pdp_filters") or [""])[0])
-    offer_type = str((qs.get("offer_type") or [""])[0]).upper()
-
-    if wid != item_id_esperado:
-        return False, "origin_url não preservou wid do Item ID exato."
-
-    if item_id_esperado not in filtros.upper():
-        return False, "origin_url não preservou pdp_filters do Item ID exato."
-
-    if offer_type != "BEST_PRICE":
-        return False, "origin_url não preservou offer_type=BEST_PRICE."
-
-    return True, "OK"
 
 
 # ============================================================
@@ -1253,13 +1055,10 @@ def requisitar_link_afiliado_no_edge(origin_url):
             "dados": dados,
         }
 
-    except Exception as erro:
+    except Exception:
         return {
             "sucesso": False,
-            "motivo": (
-                "Falha ao automatizar a interface de Afiliados: "
-                f"{type(erro).__name__}: {erro}"
-            ),
+            "motivo": "automacao_afiliado_falhou",
         }
 
     finally:
@@ -1281,67 +1080,28 @@ def requisitar_link_afiliado_no_edge(origin_url):
 
 
 def validar_resposta_gerador_afiliado(dados, product_id_esperado, item_id_esperado):
-    if not isinstance(dados, dict):
-        return {"valido": False, "motivo": "Resposta do gerador inválida."}
-
-    short_url = normalizar_url(dados.get("short_url"))
-    origin_url = normalizar_url(dados.get("origin_url"))
-    long_url = normalizar_url(dados.get("long_url"))
-    tag = str(dados.get("tag") or "").strip()
-
-    if tag != MERCADO_LIVRE_AFILIADO_TAG:
-        return {
-            "valido": False,
-            "motivo": "O gerador retornou outra etiqueta de afiliado.",
-        }
-
-    valido, motivo = link_afiliado_valido(short_url)
-    if not valido:
-        return {
-            "valido": False,
-            "motivo": f"O gerador não retornou meli.la válido: {motivo}",
-        }
-
-    origem_ok, motivo = validar_origin_url_afiliado(
-        origin_url,
-        product_id_esperado,
-        item_id_esperado,
-    )
-
-    if not origem_ok:
-        return {"valido": False, "motivo": motivo}
-
-    id_resposta = str(dados.get("id") or "").strip()
-    id_short = urlparse(short_url).path.strip("/")
-
-    if id_resposta and id_short != id_resposta:
-        return {
-            "valido": False,
-            "motivo": "O id retornado não corresponde ao short_url.",
-        }
-
-    social_destino = None
-    if long_url and url_social_ml(long_url):
-        social_destino = long_url
-
-    return {
-        "valido": True,
-        "affiliate_url": short_url,
-        "product_id": normalizar_ml_id(product_id_esperado),
-        "item_id": normalizar_ml_id(item_id_esperado),
-        "destino": sanitizar_url(origin_url),
-        "social_destino": social_destino,
-        "modo": "gerador_edge+origin_item_exato+best_price",
-    }
+    resultado = _validar_dados_gerador(dados, product_id_esperado, item_id_esperado,
+        tag_esperada=MERCADO_LIVRE_AFILIADO_TAG, dominios=dominios_permitidos())
+    if resultado["valido"]:
+        resultado["modo"] = "gerador_edge+origin_item_exato+best_price"
+    return resultado
 
 
 def gerar_link_afiliado_automatico(resultado, silencioso=False):
+    from validacao_comercial import validar_fila
+    elegivel, motivo, _ = validar_fila(CAMINHO_BANCO, resultado.get("fila_id"))
+    if not elegivel:
+        return {"valido": False, "motivo": motivo}
     product_id = normalizar_ml_id(resultado.get("product_id"))
     item_id = normalizar_ml_id(resultado.get("item_id"))
     melhor_item = normalizar_ml_id(resultado.get("melhor_item_id"))
 
     if not product_id or not item_id:
         return {"valido": False, "motivo": "Product ID ou Item ID inválido."}
+
+    fila = buscar_item_fila(resultado.get("fila_id"))
+    if not fila or normalizar_ml_id(fila[2]) != product_id or normalizar_ml_id(fila[3]) != item_id:
+        return {"valido": False, "motivo": "Contexto comercial do afiliado diverge da fila."}
 
     if melhor_item != item_id:
         return {

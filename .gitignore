@@ -21,6 +21,15 @@ __pycache__/
 data/*.db
 data/*.sqlite
 data/*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
 data/backups/
 data/locks_publicacao/
 data/copy_intelligence*.json

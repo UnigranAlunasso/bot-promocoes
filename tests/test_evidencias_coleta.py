@@ -1,5 +1,6 @@
 """Adaptador de evidências: HTTP simulado, barreira operacional e dados fictícios."""
 import copy
+from datetime import datetime, timedelta, timezone
 import importlib
 import io
 import json
@@ -84,8 +85,55 @@ class EvidenciasColetaTest(unittest.TestCase):
             t = oferta["triagem_comercial"]
             self.assertEqual(t["estado"], "PENDENTE_VERIFICACAO")
             self.assertEqual({m["codigo"] for m in t["motivos"]},
-                             {"historico_insuficiente", "deduplicacao_nao_verificada"})
+                             {"estoque_nao_verificado", "historico_insuficiente", "deduplicacao_nao_verificada"})
             self.assertIsNone(t["desconto_historico_percentual"])
+
+    def test_quantidade_em_http_200_sem_prova_de_escopo_nao_cria_snapshot_verificado(self):
+        self.itens["MLB500"]["estoque_verificado"] = True  # Dado remoto não atesta seu próprio escopo.
+        o = self.primeira()
+        comercial = importlib.import_module("ofertas_catalogo")
+        self.assertEqual(o["evidencias_comerciais"]["item"]["dados"]["available_quantity"], 5)
+        self.assertIs(o["evidencias_comerciais"]["item"]["estoque_verificado"], False)
+        snapshot = comercial.criar_observacao_preco(o, evidencias=o["evidencias_comerciais"])
+        self.assertEqual(snapshot["grau_verificacao"], "OBSERVADO")
+        self.assertFalse(snapshot["verificado"])
+        self.assertIn("estoque_nao_verificado", [m["codigo"] for m in o["triagem_comercial"]["motivos"]])
+
+    def test_coleta_simulada_alimenta_historico_reaberto_sem_promover_estoque_publico(self):
+        perfil = importlib.import_module("perfil_coleta")
+        armazenamento = importlib.import_module("persistencia_observacoes")
+        comercial = importlib.import_module("ofertas_catalogo")
+        self.f.ofertas = self.f.ofertas[:1]
+        primeiro = datetime(2026, 11, 10, 17, tzinfo=timezone.utc)
+        instantes = (primeiro, primeiro + timedelta(days=1), primeiro + timedelta(days=2))
+        pacotes = []
+        for instante, preco in zip(instantes, (149.9, 149.9, 119.9), strict=True):
+            class RelogioAPI(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return instante.astimezone(tz) if tz is not None else instante.replace(tzinfo=None)
+            self.f.ofertas[0]["price"] = self.itens["MLB500"]["price"] = preco
+            self.f.chamadas.clear()
+            with patch.object(perfil, "datetime", RelogioAPI):
+                r = self.executar(max_ofertas=1)
+            self.assertTrue(r["sucesso"], r)
+            self.assertEqual(r["requisicoes"], 7)
+            self.assertIsNone(perfil.obter_perfil())
+            o = r["ofertas"][0]
+            with armazenamento.abrir_historico_isolado(self.f.raiz) as repo:
+                pacote = repo.preparar_pacote_comercial(o, evidencias=o["evidencias_comerciais"], agora=instante)
+                self.assertEqual(len(repo.listar(o, grau_verificacao="OBSERVADO")), len(pacotes) + 1)
+                self.assertEqual(repo.listar(o, grau_verificacao="COMERCIAL_VERIFICADO"), [])
+            pacotes.append(pacote)
+        ultimo = pacotes[-1]
+        t = comercial.avaliar_oferta_coletada(ultimo["oferta"], evidencias=ultimo["evidencias"], agora=instantes[-1])
+        self.assertEqual(t["estado"], "PENDENTE_VERIFICACAO")
+        self.assertTrue({"estoque_nao_verificado", "historico_insuficiente"}.issubset({m["codigo"] for m in t["motivos"]}))
+        self.assertFalse(t["publicacao_autorizada"])
+        self.assertFalse(t["aprovacao_humana"])
+        fonte = importlib.import_module("validacao_comercial")
+        self.assertIsNone(fonte.obter_evidencias_confiaveis("MLB100", "MLB500"))
+        self.assertFalse((self.f.raiz / "nunca-criar.db").exists())
 
     def test_anuncio_pausado_e_rejeitado_sem_consulta_desnecessaria_do_vendedor(self):
         self.itens["MLB500"]["status"] = "paused"

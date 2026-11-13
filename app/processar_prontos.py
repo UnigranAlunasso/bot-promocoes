@@ -1,15 +1,11 @@
 import re
 import sqlite3
+from contextlib import closing
 
 from pathlib import Path
-from urllib.parse import (
-    parse_qs,
-    unquote,
-    urlparse,
-)
+from links_afiliado import link_afiliado_valido, sanitizar_url
 
 from gerar_promocao import (
-    garantir_colunas_mensagem,
     listar_prontos,
     buscar_promocao,
     gerar_texto,
@@ -19,7 +15,8 @@ from gerar_promocao import (
 from llm_router import (
     PROVEDOR_COPY_PADRAO,
 )
-from caminhos import resolver_caminho_banco
+from caminhos import resolver_caminho_banco, exigir_banco_existente
+from seguranca_publicacao import garantir_seguranca_operacional
 
 
 # ============================================================
@@ -76,35 +73,8 @@ def host_mercado_livre(
     )
 
 
-def validar_link_curto(
-    affiliate_url
-):
-    if not affiliate_url:
-        return False
-
-    try:
-        parsed = urlparse(
-            str(
-                affiliate_url
-            ).strip()
-        )
-
-    except Exception:
-        return False
-
-    return (
-        parsed.scheme == "https"
-        and (
-            parsed.hostname
-            or ""
-        ).lower()
-        == "meli.la"
-        and bool(
-            parsed.path.strip(
-                "/"
-            )
-        )
-    )
+def validar_link_curto(affiliate_url):
+    return link_afiliado_valido(affiliate_url)[0]
 
 
 # ============================================================
@@ -114,35 +84,14 @@ def validar_link_curto(
 def buscar_metadados_titulo(
     id_fila
 ):
-    conexao = sqlite3.connect(
-        DB_PATH
-    )
-
-    cursor = conexao.cursor()
-
-    cursor.execute(
-        """
-        SELECT
-            titulo_ia,
-            titulo_ia_provedor,
-            titulo_final,
-            titulo_origem,
-            titulo_gerado_em
-
-        FROM fila_publicacao
-
-        WHERE id = ?
-
-        LIMIT 1
-        """,
-        (
-            id_fila,
-        ),
-    )
-
-    linha = cursor.fetchone()
-
-    conexao.close()
+    caminho = exigir_banco_existente(DB_PATH)
+    with closing(sqlite3.connect(caminho.as_uri() + "?mode=ro", uri=True)) as conexao:
+        cursor = conexao.cursor()
+        cursor.execute("""
+            SELECT titulo_ia, titulo_ia_provedor, titulo_final, titulo_origem, titulo_gerado_em
+            FROM main.fila_publicacao WHERE id = ? LIMIT 1
+        """, (id_fila,))
+        linha = cursor.fetchone()
 
     if not linha:
         return {
@@ -166,324 +115,40 @@ def buscar_metadados_titulo(
 # VALIDAR PROVA DO AFILIADO
 # ============================================================
 
-def validar_afiliado(
-    id_fila
-):
-    if not DB_PATH.exists():
-        return (
-            False,
-            "Banco de dados não encontrado."
-        )
+def garantir_colunas_mensagem():
+    """Compatibilidade: valida o esquema instalado, sem migração implícita."""
+    garantir_seguranca_operacional()
 
-    conexao = sqlite3.connect(
-        DB_PATH
-    )
 
-    cursor = conexao.cursor()
+def validar_afiliado(id_fila):
+    """Reutiliza a prova central no mesmo snapshot de leitura, sem gerar links."""
+    from contextlib import closing
+    from caminhos import exigir_banco_existente
+    from seguranca_publicacao import validar_prova_afiliado_fila
 
     try:
-        cursor.execute(
-            """
-            SELECT
-                status,
-                affiliate_url,
-                affiliate_url_verificada,
-                affiliate_url_verificada_em,
-                affiliate_product_id,
-                affiliate_item_id,
-                affiliate_url_destino,
-                affiliate_verificacao_modo
-            FROM fila_publicacao
-            WHERE id = ?
-            LIMIT 1
-            """,
-            (
-                id_fila,
-            ),
-        )
-
-        linha = cursor.fetchone()
-
-    except sqlite3.Error as erro:
-        return (
-            False,
-            (
-                "Erro ao consultar "
-                "verificação do afiliado: "
-                f"{erro}"
-            )
-        )
-
-    finally:
-        conexao.close()
-
-    if not linha:
-        return (
-            False,
-            "Fila não encontrada."
-        )
-
-    (
-        status,
-        affiliate_url,
-        affiliate_url_verificada,
-        affiliate_url_verificada_em,
-        affiliate_product_id,
-        affiliate_item_id,
-        affiliate_url_destino,
-        affiliate_verificacao_modo,
-    ) = linha
-
-    # --------------------------------------------------------
-    # STATUS
-    # --------------------------------------------------------
-
-    if status != "pronto_publicar":
-        return (
-            False,
-            (
-                "Status inválido. "
-                f"Atual: {status}"
-            )
-        )
-
-    # --------------------------------------------------------
-    # FLAG DE VERIFICAÇÃO
-    # --------------------------------------------------------
-
-    if affiliate_url_verificada != 1:
-        return (
-            False,
-            "Link afiliado não está verificado."
-        )
-
-    if not affiliate_url_verificada_em:
-        return (
-            False,
-            (
-                "Link está marcado como verificado, "
-                "mas não possui data de verificação."
-            )
-        )
-
-    # --------------------------------------------------------
-    # LINK CURTO
-    # --------------------------------------------------------
-
-    if not validar_link_curto(
-        affiliate_url
-    ):
-        return (
-            False,
-            (
-                "affiliate_url não é um "
-                "meli.la válido."
-            )
-        )
-
-    # --------------------------------------------------------
-    # IDS
-    # --------------------------------------------------------
-
-    product_id = normalizar_ml_id(
-        affiliate_product_id
-    )
-
-    item_id = normalizar_ml_id(
-        affiliate_item_id
-    )
-
-    if not product_id:
-        return (
-            False,
-            "Product ID do afiliado inválido."
-        )
-
-    if not item_id:
-        return (
-            False,
-            "Item ID do afiliado inválido."
-        )
-
-    # --------------------------------------------------------
-    # MODO DE PROVA
-    # --------------------------------------------------------
-
-    modo_esperado = (
-        "gerador_edge"
-        "+origin_item_exato"
-        "+best_price"
-    )
-
-    if (
-        affiliate_verificacao_modo
-        != modo_esperado
-    ):
-        return (
-            False,
-            (
-                "Modo de verificação não aceito. "
-                "Encontrado: "
-                f"{affiliate_verificacao_modo}"
-            )
-        )
-
-    # --------------------------------------------------------
-    # ORIGIN_URL SALVA
-    # --------------------------------------------------------
-
-    if not affiliate_url_destino:
-        return (
-            False,
-            (
-                "Origin URL da verificação "
-                "não foi salva."
-            )
-        )
-
-    try:
-        parsed = urlparse(
-            affiliate_url_destino
-        )
-
-    except Exception:
-        return (
-            False,
-            "Origin URL inválida."
-        )
-
-    if (
-        parsed.scheme != "https"
-        or not host_mercado_livre(
-            parsed.hostname
-        )
-    ):
-        return (
-            False,
-            (
-                "Origin URL não pertence "
-                "ao Mercado Livre."
-            )
-        )
-
-    caminho = unquote(
-        parsed.path
-        or ""
-    ).upper()
-
-    product_encontrado = re.search(
-        r"/P/(MLB\d+)",
-        caminho,
-    )
-
-    if not product_encontrado:
-        return (
-            False,
-            (
-                "Product ID não encontrado "
-                "na Origin URL."
-            )
-        )
-
-    product_destino = (
-        product_encontrado
-        .group(1)
-        .upper()
-    )
-
-    if product_destino != product_id:
-        return (
-            False,
-            (
-                "Product ID da Origin URL "
-                "não corresponde ao afiliado."
-            )
-        )
-
-    query = parse_qs(
-        parsed.query,
-        keep_blank_values=True,
-    )
-
-    wid = normalizar_ml_id(
-        (
-            query.get(
-                "wid"
-            )
-            or [
-                None
-            ]
-        )[0]
-    )
-
-    if wid != item_id:
-        return (
-            False,
-            (
-                "wid da Origin URL não "
-                "corresponde ao Item ID."
-            )
-        )
-
-    pdp_filters = unquote(
-        (
-            query.get(
-                "pdp_filters"
-            )
-            or [
-                ""
-            ]
-        )[0]
-    ).upper()
-
-    if item_id not in pdp_filters:
-        return (
-            False,
-            (
-                "pdp_filters não contém "
-                "o Item ID verificado."
-            )
-        )
-
-    offer_type = str(
-        (
-            query.get(
-                "offer_type"
-            )
-            or [
-                ""
-            ]
-        )[0]
-    ).upper()
-
-    if offer_type != "BEST_PRICE":
-        return (
-            False,
-            (
-                "Origin URL não possui "
-                "offer_type=BEST_PRICE."
-            )
-        )
-
-    return (
-        True,
-        {
-            "affiliate_url":
-                affiliate_url,
-
-            "product_id":
-                product_id,
-
-            "item_id":
-                item_id,
-
-            "destino":
-                affiliate_url_destino,
-
-            "modo":
-                affiliate_verificacao_modo,
-        }
-    )
+        caminho = exigir_banco_existente(DB_PATH)
+        with closing(sqlite3.connect(caminho.as_uri() + "?mode=ro", uri=True)) as conexao:
+            cursor = conexao.cursor()
+            cursor.execute("BEGIN")
+            cursor.execute("""
+                SELECT status, affiliate_url, affiliate_product_id, affiliate_item_id,
+                       affiliate_url_destino, affiliate_verificacao_modo
+                FROM main.fila_publicacao WHERE id = ? LIMIT 1
+            """, (id_fila,))
+            linha = cursor.fetchone()
+            if not linha:
+                return False, "Fila não encontrada."
+            status, url, produto, item, destino, modo = linha
+            if status != "pronto_publicar":
+                return False, "Status inválido para preparar mensagem."
+            valido, motivo = validar_prova_afiliado_fila(id_fila, url, conexao=conexao)
+            if not valido:
+                return False, motivo
+            return True, dict(affiliate_url=url, product_id=normalizar_ml_id(produto),
+                              item_id=normalizar_ml_id(item), destino=destino, modo=modo)
+    except (sqlite3.Error, FileNotFoundError):
+        return False, "Não foi possível consultar a prova do afiliado."
 
 
 # ============================================================
@@ -493,6 +158,10 @@ def validar_afiliado(
 def processar_item(
     id_fila
 ):
+    from validacao_comercial import validar_fila
+    elegivel, motivo, contexto_esperado = validar_fila(DB_PATH, id_fila)
+    if not elegivel:
+        return False, motivo
     # --------------------------------------------------------
     # TRAVA DE SEGURANÇA DO AFILIADO
     # --------------------------------------------------------
@@ -523,6 +192,10 @@ def processar_item(
             "Produto não encontrado."
         )
 
+    afiliado_esperado = (prova["product_id"], prova["item_id"], prova["affiliate_url"])
+    if (promocao[5], promocao[6], promocao[7]) != afiliado_esperado:
+        return False, "Contexto do afiliado mudou antes da preparação da mensagem."
+
     resultado = gerar_texto(
         promocao
     )
@@ -546,6 +219,8 @@ def processar_item(
     salvo = salvar_mensagem_final(
         id_fila,
         texto,
+        contexto_esperado=contexto_esperado,
+        promocao_esperada=promocao,
     )
 
     if not salvo:
@@ -659,12 +334,10 @@ def processar_todos():
                 )
             )
 
-        except Exception as erro:
+        except Exception:
             sucesso = False
 
-            resultado = str(
-                erro
-            )
+            resultado = "preparacao_mensagem_inconclusiva"
 
         resultados.append(
             (
@@ -681,9 +354,7 @@ def processar_todos():
 
             print(
                 "🔗 Link:",
-                resultado[
-                    "affiliate_url"
-                ],
+                sanitizar_url(resultado["affiliate_url"]) or "link_nao_exibido",
             )
 
             print(

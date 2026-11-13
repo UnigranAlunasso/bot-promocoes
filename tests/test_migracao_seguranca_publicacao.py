@@ -318,7 +318,7 @@ class SegurancaPublicacaoTest(unittest.TestCase):
                     with contextlib.closing(sqlite3.connect(caminho)) as con:
                         self.instalar_destrutivo(con)
                         con.commit()
-                    return types.SimpleNamespace(json=lambda: {"ok": True, "result": {"message_id": 42}})
+                    return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}})
                 with patch.object(telegram.httpx, "post", side_effect=aceitou) as post:
                     self.assertFalse(telegram.publicar(telegram.buscar_promocao(1)))
                     post.assert_called_once()
@@ -337,7 +337,7 @@ class SegurancaPublicacaoTest(unittest.TestCase):
     def test_fluxo_publicador_existente_confirma_e_deduplica_com_transporte_falso(self):
         for modo in ("DELETE", "WAL"):
             with self.subTest(modo=modo), self.telegram_sintetico(modo) as (telegram, caminho, mensagem):
-                resposta = types.SimpleNamespace(json=lambda: {"ok": True, "result": {"message_id": 42}})
+                resposta = types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}})
                 with patch.object(telegram.httpx, "post", return_value=resposta) as post:
                     self.assertTrue(telegram.publicar(telegram.buscar_promocao(1)))
                     self.assertFalse(telegram.publicar(telegram.buscar_promocao(1)))

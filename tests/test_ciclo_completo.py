@@ -5,6 +5,7 @@ pertencem à pasta temporária; os dados abaixo não são provas de produção.
 """
 import contextlib
 import copy
+from datetime import datetime, timedelta, timezone
 import importlib
 import io
 import json
@@ -19,7 +20,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 import test_migracao_indice_fila as fixtures
-from suporte_publicacao_isolada import instalar_barreira, preparar_oauth_isolado
+from suporte_publicacao_isolada import instalar_barreira, preparar_oauth_isolado, preparar_comercial_isolado
 
 PRODUTO = "Fone de ouvido Bluetooth Sintetico"
 PRODUCT_ID = "MLB900000001"
@@ -126,6 +127,9 @@ class CicloCompletoTest(unittest.TestCase):
                              ("classificar_categorias", "classificar_categorias")):
             getattr(self.modulos[nome], funcao)()
         self.anteriores = self.historicos()
+        self.comercial = preparar_comercial_isolado(self.banco, [dict(product_id=PRODUCT_ID,
+            item_id=o["item_id"], produto=PRODUTO, preco=o["price"], vendedor=o["seller_id"]) for o in self.ofertas])
+        self.addCleanup(self.comercial.close)
 
     def get(self, url, **kw):
         caminho = urlsplit(url).path
@@ -232,6 +236,106 @@ class CicloCompletoTest(unittest.TestCase):
         self.assertEqual(len(self.tentativas), 1)
         self.assertEqual(len(self.aprovacoes), 1)
         self.assertEqual(self.historicos(), self.anteriores)
+
+    def triagem_sintetica(self, *, evidencias_completas):
+        """Costura só do ensaio; não é uma ponte operacional ou outro radar."""
+        radar = self.modulos["radar_mercadolivrre"]
+        headers = {"Authorization": "Bearer token-ml-sintetico"}
+        produto = radar.buscar_detalhes_produto(PRODUCT_ID, headers)
+        ofertas = radar.buscar_ofertas(PRODUCT_ID, headers)
+        # Reutiliza a normalização da homologação, sem ativar outro cliente,
+        # consultar provedores ou liberar SQLite dentro do perfil de coleta.
+        perfil = importlib.import_module("perfil_coleta").PerfilColeta("fone de ouvido", "token-ml-sintetico")
+        perfil.observar(produto, ofertas[:3], ofertas[:3])
+        oferta = perfil.ofertas[0]
+        self.assertEqual((oferta["item_id"], oferta["preco"]), (ITEM_ID, 100.0))
+        agora = datetime.fromisoformat(oferta["observado_em"]).astimezone(timezone.utc)
+        provas = {}
+        comercial = importlib.import_module("ofertas_catalogo")
+        if evidencias_completas:
+            def prova(fonte, dados):
+                return dict(verificado=True, fonte=fonte, consultado_em=agora.isoformat(), dados=dados)
+            # Evidências integralmente fictícias. O item é o mesmo fixture
+            # retornado pelo HTTP falso nas revalidações do fluxo existente.
+            provas["item"] = prova("items", copy.deepcopy(self.detalhe))
+            provas["vendedor"] = prova("users", dict(id=100, status={"site_status": "active"},
+                                                    seller_reputation={"level_id": "5_green"}))
+            armazenamento = importlib.import_module("persistencia_observacoes")
+            with armazenamento.abrir_historico_isolado(self.f.pasta) as repositorio:
+                for dias, preco in ((7, 220.0), (2, 200.0)):
+                    instante = agora - timedelta(days=dias)
+                    antiga, evidencias = copy.deepcopy((oferta, provas))
+                    antiga.update(preco=preco, observado_em=instante.isoformat())
+                    evidencias["item"]["dados"]["price"] = preco
+                    for evidencia in evidencias.values():
+                        evidencia["consultado_em"] = instante.isoformat()
+                    self.assertTrue(repositorio.registrar(antiga, evidencias=evidencias, agora=instante))
+                pacote = repositorio.preparar_pacote_comercial(oferta, evidencias=provas, agora=agora)
+                oferta, provas = pacote["oferta"], pacote["evidencias"]
+                self.pacote_comercial = copy.deepcopy(pacote)
+            self.assertTrue(provas["historico"]["verificado"])
+            self.assertEqual(len(provas["historico"]["dados"]["observacoes"]), 2)
+            dia = self.f.fila.data_operacional_atual()
+            provas["deduplicacao"] = prova("fila_publicacao", dict(item_id=ITEM_ID, data_operacional=dia,
+                ja_existe=self.f.fila.candidato_ja_existe(ITEM_ID, data_operacional=dia)))
+        else:
+            dia = self.f.fila.data_operacional_atual()
+        resultado = comercial.avaliar_oferta_coletada(oferta, evidencias=provas, agora=agora, data_operacional=dia)
+        self.assertFalse(resultado["aprovacao_humana"])
+        self.assertFalse(resultado["publicacao_autorizada"])
+        return oferta, resultado
+
+    def test_triagem_pendente_nao_obtem_autorizacao_de_publicacao(self):
+        _, triagem = self.triagem_sintetica(evidencias_completas=False)
+        self.assertEqual(triagem["estado"], "PENDENTE_VERIFICACAO")
+        self.assertIn("historico_insuficiente", [m["codigo"] for m in triagem["motivos"]])
+        self.assertFalse(triagem["pode_solicitar_aprovacao"])
+        autorizado, motivo = self.s.validar_publicacao_real(1, triagem["estado"],
+            "Mensagem exclusivamente sintética. https://meli.la/TESTE_NAO_USAR",
+            "https://meli.la/TESTE_NAO_USAR", "telegram", DESTINO)
+        self.assertFalse(autorizado)
+        self.assertIn("status", motivo.lower())
+        self.edge.assert_not_called()
+        self.assertEqual((self.tentativas, self.aprovacoes), ([], []))
+        self.assertIsNone(self.linha("SELECT id FROM fila_publicacao WHERE item_id=?", (ITEM_ID,)))
+        self.assertEqual(self.historicos(), self.anteriores)
+
+    def test_pacote_do_historico_alimenta_trava_operacional_sem_dispensa_de_aprovacao(self):
+        _, triagem = self.triagem_sintetica(evidencias_completas=True)
+        self.assertEqual(triagem["estado"], "ELEGIVEL_PARA_APROVACAO")
+        fonte = importlib.import_module("validacao_comercial")
+        # Só o fixture instala o pacote produzido pelo adaptador; a aplicação
+        # continua sem fornecedor operacional habilitado por padrão.
+        with patch.object(fonte, "obter_evidencias_confiaveis", return_value=self.pacote_comercial):
+            self.preparar()
+            elegivel, motivo, contexto = fonte.validar_fila(self.banco, self.fila_id)
+            self.assertTrue(elegivel, motivo)
+            self.assertIsInstance(contexto, str)
+            self.aprovar = False
+            self.assertFalse(self.publicar())
+        self.assertEqual(len(self.aprovacoes), 1)
+        self.assertEqual(self.tentativas, [])
+        self.assertEqual(self.historicos(), self.anteriores)
+
+    def test_triagem_elegivel_chega_a_aprovacao_sem_enviar_quando_rejeitada(self):
+        _, triagem = self.triagem_sintetica(evidencias_completas=True)
+        self.assertEqual(triagem["estado"], "ELEGIVEL_PARA_APROVACAO", triagem)
+        self.assertEqual(triagem["desconto_historico_percentual"], 50.0)
+        self.preparar()
+        self.aprovar = False
+        self.assertFalse(self.publicar())
+        self.assertEqual(len(self.aprovacoes), 1)
+        self.assertEqual(self.tentativas, [])
+        self.assertIsNone(self.linha("SELECT estado FROM controle_publicacao WHERE fila_id=?", (self.fila_id,)))
+        self.assertIsNone(self.linha("SELECT id FROM publicacoes_enviadas WHERE fila_id=?", (self.fila_id,)))
+        self.assertEqual(self.historicos(), self.anteriores)
+
+    def test_triagem_elegivel_ate_telegram_falso_com_aprovacao_especifica(self):
+        oferta, triagem = self.triagem_sintetica(evidencias_completas=True)
+        self.assertEqual(triagem["estado"], "ELEGIVEL_PARA_APROVACAO", triagem)
+        self.exigir_ciclo_completo()  # Mesmo fluxo, aprovação e transporte falso já testados.
+        self.assertEqual(self.linha("SELECT item_id,product_id,preco FROM fila_publicacao WHERE id=?", (self.fila_id,)),
+                         (oferta["item_id"], oferta["product_id"], oferta["preco"]))
 
     def test_ciclo_completo_e_repeticao_sem_novo_envio(self):
         self.exigir_ciclo_completo()

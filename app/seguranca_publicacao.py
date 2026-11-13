@@ -4,10 +4,12 @@ import re
 import secrets
 import sqlite3
 import sys
-from contextlib import ExitStack
+import threading
+import time
+import tempfile
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
 from urllib.parse import (
-    parse_qs,
-    unquote,
     urlparse,
 )
 
@@ -30,12 +32,36 @@ from triggers_publicacao import TRIGGERS_PUBLICACAO, TABELAS_ESCRITAS_PUBLICACAO
 from checks_publicacao import validar_checks_controle
 from expressoes_sqlite import snapshot_validacao, validar_expressoes_esquema, verificar_integridade_segura
 from contratos_sqlite import validar_contratos_publicacao, validar_tabela_publicacao
+from validacao_comercial import validar_fila as validar_fila_comercial
+from links_afiliado import (
+    link_afiliado_valido as _validar_link_estrutural,
+    validar_origin_url_afiliado,
+)
 
 
-load_dotenv()
+# Honrar a barreira também aqui, sem depender da versão do python-dotenv.
+# Sem a opção de desativação, o comportamento operacional permanece igual.
+if os.environ.get("PYTHON_DOTENV_DISABLED", "").casefold() not in {"1", "true", "t", "yes", "y"}:
+    load_dotenv()
 
 
 CAMINHO_BANCO = resolver_caminho_banco()
+
+# Vínculo adicional da reserva ao contexto aprovado. Não persiste evidências,
+# não substitui a confirmação humana e não sobrevive a reinícios: falha fechada.
+_CONTEXTOS_COMERCIAIS_APROVADOS = {}
+_LOCK_CONTEXTOS_COMERCIAIS = threading.Lock()
+
+SQL_AUDITORIA_TECNICA = """
+    CREATE TABLE IF NOT EXISTS auditoria_teste_tecnico (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        canal TEXT NOT NULL,
+        destino TEXT NOT NULL,
+        acao TEXT NOT NULL,
+        hash_mensagem TEXT NOT NULL,
+        criado_em DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+"""
 
 
 # ============================================================
@@ -558,9 +584,14 @@ def _validar_bloqueio_ativo(
         BloqueioPublicacao,
     ) and (
         bloqueio.ativo
+        and bloqueio.arquivo is not None
+        and not bloqueio.arquivo.closed
         and bloqueio.fila_id == fila_id
         and bloqueio.canal == str(canal)
         and bloqueio.destino == str(destino)
+        and bloqueio.caminho == BloqueioPublicacao(
+            fila_id, canal, destino, caminho_banco=CAMINHO_BANCO,
+        ).caminho
     )
 
 
@@ -766,16 +797,7 @@ def aplicar_migracao_publicacao(
         )
         """)
 
-        cursor.execute("""
-        CREATE TABLE IF NOT EXISTS auditoria_teste_tecnico (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            canal TEXT NOT NULL,
-            destino TEXT NOT NULL,
-            acao TEXT NOT NULL,
-            hash_mensagem TEXT NOT NULL,
-            criado_em DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-        """)
+        cursor.execute(SQL_AUDITORIA_TECNICA)
 
         # Métricas são secundárias ao envio confirmado, mas sua estrutura é
         # preparada nesta migração explícita para que o publicador não faça
@@ -1398,26 +1420,66 @@ def registrar_teste_tecnico(
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
         garantir_seguranca_operacional(conexao=conexao)
-        cursor.execute("""
-            INSERT INTO auditoria_teste_tecnico (
-                canal,
-                destino,
-                acao,
-                hash_mensagem
-            )
-            VALUES (?, ?, ?, ?)
-        """, (
-            canal,
-            str(destino),
-            acao,
-            gerar_hash_mensagem(mensagem),
-        ))
+        _inserir_auditoria_tecnica(cursor, canal, destino, acao, mensagem)
         conexao.commit()
 
     except Exception:
         conexao.rollback()
         raise
 
+    finally:
+        conexao.close()
+
+
+def _inserir_auditoria_tecnica(cursor, canal, destino, acao, mensagem):
+    cursor.execute("""
+        INSERT INTO auditoria_teste_tecnico(canal,destino,acao,hash_mensagem)
+        VALUES (?, ?, ?, ?)
+    """, (canal, str(destino), acao, gerar_hash_mensagem(mensagem)))
+
+
+@contextmanager
+def abrir_auditoria_tecnica_isolada(caminho):
+    """Banco novo em temporário, só auditoria técnica; nunca usa CAMINHO_BANCO.
+
+    O chamador possui o diretório descartável e o remove depois de fechar este
+    contexto. Reutiliza o esquema, INSERT e validadores existentes.
+    """
+    caminho = Path(caminho).resolve()
+    temporarios = Path(tempfile.gettempdir()).resolve()
+    projeto = Path(__file__).resolve().parent.parent
+    if (not caminho.is_relative_to(temporarios) or caminho.is_relative_to(projeto)
+            or caminho.parent == temporarios or not caminho.parent.is_dir()
+            or caminho.exists()):
+        raise ValueError("auditoria_tecnica_exige_banco_temporario_novo")
+    conexao = sqlite3.connect(caminho, timeout=5)
+
+    def validar():
+        validar_conexao_banco(conexao, caminho)
+        cursor = conexao.cursor()
+        objetos = cursor.execute("SELECT name,type FROM main.sqlite_master").fetchall()
+        if any(tipo != "table" or nome not in {"auditoria_teste_tecnico", "sqlite_sequence"}
+               for nome, tipo in objetos):
+            raise ValueError("auditoria_tecnica_esquema_incompativel")
+        validar_expressoes_esquema(cursor)
+        validar_tabela_publicacao(cursor, "auditoria_teste_tecnico")
+        validar_triggers_publicacao(cursor, tabelas_gravadas=("auditoria_teste_tecnico",))
+
+    def registrar(*, canal, destino, acao, mensagem):
+        try:
+            conexao.execute("BEGIN IMMEDIATE")
+            validar()
+            _inserir_auditoria_tecnica(conexao.cursor(), canal, destino, acao, mensagem)
+            conexao.commit()
+        except BaseException:
+            conexao.rollback()
+            raise
+
+    try:
+        conexao.execute(SQL_AUDITORIA_TECNICA)
+        validar()
+        conexao.commit()
+        yield registrar
     finally:
         conexao.close()
 
@@ -1453,6 +1515,45 @@ def _terminal_interativo():
 
     entrada = getattr(sys, "stdin", None)
     return bool(entrada and entrada.isatty())
+
+
+def _chave_contexto_comercial(fila_id, canal, destino, token_hash):
+    return str(CAMINHO_BANCO), fila_id, canal, str(destino), token_hash
+
+
+def _validar_contexto_comercial_reservado(conexao, fila_id, canal, destino, token_hash, mensagem):
+    autorizado, motivo = _validar_chaves_publicacao(canal, destino)
+    if not autorizado:
+        return False, motivo
+    elegivel, motivo, contexto_hash = validar_fila_comercial(CAMINHO_BANCO, fila_id, conexao=conexao)
+    if not elegivel:
+        return False, motivo
+    linha = conexao.execute("""
+        SELECT c.hash_mensagem,c.confirmacao_hash,f.mensagem_final,f.affiliate_url
+        FROM controle_publicacao c JOIN fila_publicacao f ON f.id=c.fila_id
+        WHERE c.fila_id=? AND c.canal=? AND c.destino=? AND c.token_hash=?
+          AND c.estado IN ('reservada','enviando')
+    """, (fila_id, canal, str(destino), token_hash)).fetchone()
+    if (linha is None or linha[0] != gerar_hash_mensagem(linha[2])
+            or mensagem is not None and linha[0] != gerar_hash_mensagem(mensagem)
+            or linha[1] != _hash_confirmacao_humana(fila_id, canal, destino, linha[0])):
+        return False, "Reserva ou mensagem não corresponde à confirmação humana."
+    autorizado, motivo = validar_prova_afiliado_fila(
+        fila_id, linha[3], linha[2], conexao=conexao,
+    )
+    if not autorizado:
+        return False, motivo
+    autorizado, motivo = validar_conformidade_ml(linha[3], canal)
+    if not autorizado:
+        return False, motivo
+    with _LOCK_CONTEXTOS_COMERCIAIS:
+        vinculo = _CONTEXTOS_COMERCIAIS_APROVADOS.get(_chave_contexto_comercial(fila_id, canal, destino, token_hash))
+    if (vinculo is None or vinculo[0] != contexto_hash
+            or time.monotonic() - vinculo[1] > 900 or vinculo[3] != os.getpid()):
+        return False, "Contexto comercial aprovado ausente, vencido ou alterado; exige nova confirmação humana."
+    if vinculo[2] != linha[3]:
+        return False, "Link afiliado mudou após a confirmação humana; exige nova aprovação."
+    return True, "Contexto comercial e confirmação humana válidos."
 
 
 def _hash_confirmacao_humana(fila_id, canal, destino, hash_mensagem):
@@ -1652,53 +1753,7 @@ def validar_mensagem(mensagem):
 # ============================================================
 
 def validar_link_afiliado(url):
-    if not url:
-        return (
-            False,
-            "Link afiliado ausente."
-        )
-
-    try:
-        endereco = urlparse(
-            url.strip()
-        )
-
-    except Exception:
-        return (
-            False,
-            "Link afiliado inválido."
-        )
-
-    if endereco.scheme.lower() != "https":
-        return (
-            False,
-            "Link afiliado precisa usar HTTPS."
-        )
-
-    dominio = (
-        endereco.hostname
-        or ""
-    ).lower()
-
-    if dominio not in dominios_permitidos():
-        return (
-            False,
-            (
-                "Domínio afiliado não autorizado: "
-                f"{dominio}"
-            )
-        )
-
-    if not endereco.path:
-        return (
-            False,
-            "Link afiliado sem caminho válido."
-        )
-
-    return (
-        True,
-        "OK"
-    )
+    return _validar_link_estrutural(url, dominios=dominios_permitidos())
 
 
 
@@ -1750,9 +1805,13 @@ def validar_prova_afiliado_fila(
     fila_id,
     affiliate_url=None,
     mensagem=None,
+    *,
+    conexao=None,
 ):
     """
-    Valida a prova persistida pelo afiliado.py.
+    Valida a consistência da prova persistida pelo afiliado.py, não comissão.
+
+    Uma conexão fornecida permanece sob responsabilidade do chamador.
 
     Exige:
     - affiliate_url_verificada = 1
@@ -1771,43 +1830,41 @@ def validar_prova_afiliado_fila(
     """
 
     try:
-        conexao = sqlite3.connect(
-            exigir_banco_existente(CAMINHO_BANCO)
-        )
+        with ExitStack() as recursos:
+            if conexao is None:
+                caminho = exigir_banco_existente(CAMINHO_BANCO)
+                conexao = recursos.enter_context(closing(sqlite3.connect(
+                    caminho.as_uri() + "?mode=ro", uri=True,
+                )))
+            else:
+                validar_conexao_banco(conexao, CAMINHO_BANCO)
+            cursor = conexao.cursor()
+            cursor.execute(
+                """
+                SELECT
+                    affiliate_url,
+                    affiliate_url_verificada,
+                    affiliate_url_verificada_em,
+                    affiliate_product_id,
+                    affiliate_item_id,
+                    affiliate_url_destino,
+                    affiliate_verificacao_modo,
+                    product_id,
+                    item_id
+                FROM main.fila_publicacao
+                WHERE id = ?
+                LIMIT 1
+                """,
+                (fila_id,),
+            )
+            linha = cursor.fetchone()
 
-        cursor = conexao.cursor()
-
-        cursor.execute(
-            """
-            SELECT
-                affiliate_url,
-                affiliate_url_verificada,
-                affiliate_url_verificada_em,
-                affiliate_product_id,
-                affiliate_item_id,
-                affiliate_url_destino,
-                affiliate_verificacao_modo,
-                product_id,
-                item_id
-            FROM fila_publicacao
-            WHERE id = ?
-            LIMIT 1
-            """,
-            (
-                fila_id,
-            ),
-        )
-
-        linha = cursor.fetchone()
-        conexao.close()
-
-    except sqlite3.Error as erro:
+    except (sqlite3.Error, FileNotFoundError):
         return (
             False,
             (
                 "Não foi possível consultar "
-                "a prova do afiliado: "
-                f"{erro}"
+                "a prova do afiliado."
             ),
         )
 
@@ -1950,136 +2007,11 @@ def validar_prova_afiliado_fila(
             "Origin URL da prova do afiliado está ausente.",
         )
 
-    try:
-        origem = urlparse(
-            str(
-                origin_url
-            ).strip()
-        )
-
-    except Exception:
-        return (
-            False,
-            "Origin URL da prova do afiliado é inválida.",
-        )
-
-    if origem.scheme.lower() != "https":
-        return (
-            False,
-            "Origin URL da prova não usa HTTPS.",
-        )
-
-    if not host_mercado_livre(
-        origem.hostname
-    ):
-        return (
-            False,
-            (
-                "Origin URL da prova não pertence "
-                "ao Mercado Livre."
-            ),
-        )
-
-    caminho = unquote(
-        origem.path
-        or ""
-    ).upper()
-
-    encontrado = re.search(
-        r"/P/(MLB\d+)",
-        caminho,
+    origem_ok, motivo = validar_origin_url_afiliado(
+        origin_url, product_id_prova, item_id_prova,
     )
-
-    if not encontrado:
-        return (
-            False,
-            (
-                "Product ID não foi encontrado "
-                "na Origin URL da prova."
-            ),
-        )
-
-    product_id_origem = normalizar_ml_id(
-        encontrado.group(1)
-    )
-
-    if product_id_origem != product_id_prova:
-        return (
-            False,
-            (
-                "Product ID da Origin URL não "
-                "corresponde à prova."
-            ),
-        )
-
-    query = parse_qs(
-        origem.query,
-        keep_blank_values=True,
-    )
-
-    wid = normalizar_ml_id(
-        (
-            query.get(
-                "wid"
-            )
-            or [
-                None
-            ]
-        )[0]
-    )
-
-    if wid != item_id_prova:
-        return (
-            False,
-            (
-                "wid da Origin URL não corresponde "
-                "ao Item ID da prova."
-            ),
-        )
-
-    pdp_filters = unquote(
-        (
-            query.get(
-                "pdp_filters"
-            )
-            or [
-                ""
-            ]
-        )[0]
-    ).upper()
-
-    # Exigimos o formato item_id:MLB...
-    if (
-        f"ITEM_ID:{item_id_prova}"
-        not in pdp_filters
-    ):
-        return (
-            False,
-            (
-                "pdp_filters da Origin URL não "
-                "confirma o Item ID exato."
-            ),
-        )
-
-    offer_type = str(
-        (
-            query.get(
-                "offer_type"
-            )
-            or [
-                ""
-            ]
-        )[0]
-    ).strip().upper()
-
-    if offer_type != "BEST_PRICE":
-        return (
-            False,
-            (
-                "Origin URL da prova não possui "
-                "offer_type=BEST_PRICE."
-            ),
-        )
+    if not origem_ok:
+        return False, "Origin URL da prova incompatível: " + motivo
 
     # A mensagem final precisa publicar justamente o link
     # que passou por toda a validação acima.
@@ -2088,9 +2020,9 @@ def validar_prova_afiliado_fila(
             mensagem
         )
 
-        if str(
-            url_salva
-        ).strip() not in mensagem_texto:
+        # O formato operacional usa URL em texto simples, separada por espaços
+        # ou quebras de linha. Um prefixo de outra URL não é o link aprovado.
+        if str(url_salva).strip() not in mensagem_texto.split():
             return (
                 False,
                 (
@@ -2101,7 +2033,7 @@ def validar_prova_afiliado_fila(
 
     return (
         True,
-        "Prova forte do afiliado confirmada.",
+        "Prova registrada do afiliado consistente; comissão não comprovada.",
     )
 
 
@@ -2391,15 +2323,11 @@ def validar_limite_horario(
 # ============================================================
 
 
-def _validar_publicacao_para_reserva(
-    fila_id,
-    canal,
-    destino,
-    mensagem,
-    status,
-    affiliate_url,
-):
+def _validar_chaves_publicacao(canal, destino):
+    """Reconsulta desligamento e destino também após a reserva, antes do envio."""
     canal_normalizado = str(canal).strip().lower()
+    if canal != canal_normalizado or str(destino) != str(destino).strip():
+        return False, "Canal ou destino não canônico; espaços e aliases não podem criar outra identidade de publicação."
 
     if canal_normalizado == "telegram":
         if not publicacao_ativa():
@@ -2418,6 +2346,16 @@ def _validar_publicacao_para_reserva(
     else:
         return False, "Canal de publicação não autorizado."
 
+    return validar_destino_publicacao(canal, destino)
+
+
+def _validar_publicacao_para_reserva(
+    fila_id, canal, destino, mensagem, status, affiliate_url, *, conexao=None,
+):
+    autorizado, motivo = _validar_chaves_publicacao(canal, destino)
+    if not autorizado:
+        return False, motivo
+
     for validador, valor in (
         (validar_status, status),
         (validar_mensagem, mensagem),
@@ -2432,6 +2370,7 @@ def _validar_publicacao_para_reserva(
         fila_id=fila_id,
         affiliate_url=affiliate_url,
         mensagem=mensagem,
+        conexao=conexao,
     )
 
     if not valido:
@@ -2499,6 +2438,7 @@ def reservar_publicacao(
         return False, "Promoção não encontrada na fila.", None
 
     produto, status, affiliate_url, mensagem_atual = contexto
+    affiliate_url_aprovada = affiliate_url
     if mensagem_atual != mensagem:
         return (
             False,
@@ -2515,6 +2455,10 @@ def reservar_publicacao(
         affiliate_url=affiliate_url,
     )
     if not valido:
+        return False, motivo, None
+
+    elegivel, motivo, contexto_comercial = validar_fila_comercial(CAMINHO_BANCO, fila_id)
+    if not elegivel:
         return False, motivo, None
 
     confirmacao_hash, motivo = _solicitar_confirmacao_humana(
@@ -2552,6 +2496,10 @@ def reservar_publicacao(
 
         status, affiliate_url, mensagem_atual = fila
 
+        if affiliate_url != affiliate_url_aprovada:
+            conexao.rollback()
+            return False, "Link afiliado mudou durante a confirmação humana; exige nova aprovação.", None
+
         if mensagem_atual != mensagem:
             conexao.rollback()
             return (
@@ -2576,11 +2524,28 @@ def reservar_publicacao(
             mensagem=mensagem_atual,
             status=status,
             affiliate_url=affiliate_url,
+            conexao=conexao,
         )
 
         if not valido:
             conexao.rollback()
             return False, motivo, None
+
+        elegivel, motivo, contexto_atual = validar_fila_comercial(CAMINHO_BANCO, fila_id, conexao=conexao)
+        if not elegivel or contexto_atual != contexto_comercial:
+            conexao.rollback()
+            return False, motivo if not elegivel else "Contexto comercial mudou após a aprovação humana.", None
+
+        # Dados antigos podem conter aliases que o índice BINARY distingue.
+        # Detectar sem normalizar/apagar registros e sem ignorar seu bloqueio.
+        for tabela in ("controle_publicacao", "publicacoes_enviadas"):
+            for canal_salvo, destino_salvo in cursor.execute(
+                f"SELECT canal, destino FROM {tabela} WHERE fila_id = ?", (fila_id,),
+            ):
+                if (canal_salvo.strip().lower() == canal and destino_salvo.strip() == str(destino)
+                        and (canal_salvo != canal or destino_salvo != str(destino))):
+                    conexao.rollback()
+                    return False, "Identidade legada não canônica exige revisão manual antes de outra reserva.", None
 
         cursor.execute("""
             SELECT 1
@@ -2725,6 +2690,14 @@ def reservar_publicacao(
         )
 
         conexao.commit()
+        instante = time.monotonic()
+        with _LOCK_CONTEXTOS_COMERCIAIS:
+            for chave, vinculo in list(_CONTEXTOS_COMERCIAIS_APROVADOS.items()):
+                if instante - vinculo[1] > 900:
+                    _CONTEXTOS_COMERCIAIS_APROVADOS.pop(chave, None)
+            _CONTEXTOS_COMERCIAIS_APROVADOS[_chave_contexto_comercial(fila_id, canal, destino, token_hash)] = (
+                contexto_comercial, instante, affiliate_url_aprovada, os.getpid(),
+            )
         return True, "Reserva criada.", token_reserva
 
     except sqlite3.Error:
@@ -2769,6 +2742,10 @@ def iniciar_envio_publicacao(
         cursor = conexao.cursor()
         cursor.execute("BEGIN IMMEDIATE")
         garantir_seguranca_operacional(conexao=conexao)
+        elegivel, motivo = _validar_contexto_comercial_reservado(conexao, fila_id, canal, destino, token_hash, mensagem)
+        if not elegivel:
+            conexao.rollback()
+            return False, motivo
         cursor.execute("""
             UPDATE controle_publicacao
             SET estado = 'enviando',
@@ -2817,8 +2794,20 @@ def validar_autorizacao_envio(
     destino,
     token_reserva,
     bloqueio,
+    mensagem=None,
+    *,
+    consumir=False,
 ):
-    """Confere a autorização persistida imediatamente antes da ação externa."""
+    """Confere a autorização; transportes exigem consumir=True antes de agir.
+
+    O vínculo em memória é retirado uma única vez sob mutex, sem restauração
+    após falhas. O estado enviando já persistido bloqueia outras reservas;
+    reinícios perdem todos os vínculos e exigem reconciliação, nunca reenvio.
+    A consulta padrão continua somente leitura para os chamadores existentes.
+    """
+
+    if consumir and mensagem is None:
+        return False, "Consumo da autorização exige a mensagem exata."
 
     if not _validar_bloqueio_ativo(
         bloqueio,
@@ -2835,6 +2824,7 @@ def validar_autorizacao_envio(
     garantir_seguranca_operacional()
     conexao = _abrir_conexao_publicacao()
     try:
+        conexao.execute("BEGIN")
         linha = conexao.execute("""
             SELECT 1
             FROM controle_publicacao
@@ -2852,7 +2842,16 @@ def validar_autorizacao_envio(
         )).fetchone()
         if linha is None:
             return False, "Reserva não está autorizada para envio externo."
-        return True, "Envio autorizado."
+        valido, motivo = _validar_contexto_comercial_reservado(conexao, fila_id, canal, destino, token_hash, mensagem)
+        if not valido or not consumir:
+            return valido, motivo
+        with _LOCK_CONTEXTOS_COMERCIAIS:
+            vinculo = _CONTEXTOS_COMERCIAIS_APROVADOS.pop(
+                _chave_contexto_comercial(fila_id, canal, destino, token_hash), None,
+            )
+        if vinculo is None or time.monotonic() - vinculo[1] > 900 or vinculo[3] != os.getpid():
+            return False, "Autorização de transporte já consumida, vencida ou indisponível."
+        return True, "Autorização consumida para uma única tentativa de transporte."
     finally:
         conexao.close()
 
@@ -3595,10 +3594,8 @@ def validar_publicacao_real(
             motivo
         )
 
-    return (
-        True,
-        "Publicação autorizada."
-    )
+    elegivel, motivo, _ = validar_fila_comercial(CAMINHO_BANCO, fila_id)
+    return elegivel, motivo if not elegivel else "Publicação autorizada."
 
 
 # ============================================================

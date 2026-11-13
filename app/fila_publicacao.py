@@ -13,6 +13,7 @@ from caminhos import (
 from contratos_sqlite import validar_contratos_publicacao
 from expressoes_sqlite import validar_expressoes_esquema
 from triggers_publicacao import validar_triggers_publicacao
+from validacao_comercial import avaliar_contexto
 
 CAMINHO_BANCO = resolver_caminho_banco()
 
@@ -214,6 +215,13 @@ def salvar_candidato_fila(
                 raise ValueError("UNIQUE(item_id, data_operacional) incompatível.")
         except ValueError as erro:
             raise RuntimeError(f"Estrutura da fila incompatível: {erro}") from erro
+
+        elegivel, motivo, _ = avaliar_contexto(conexao, product_id=product_id, item_id=item_id,
+            produto=produto, preco=preco, data_operacional=data_operacional)
+        if not elegivel:
+            conexao.rollback()
+            print(motivo)
+            return False
 
         # O índice único é a autoridade de concorrência. A cláusula de
         # conflito explicita preserva erros de integridade que não são a

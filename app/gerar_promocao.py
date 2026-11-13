@@ -260,7 +260,8 @@ def extrair_titulo_mensagem(texto):
 
 def salvar_mensagem_final(
     id_fila,
-    texto
+    texto,
+    *, contexto_esperado=None, promocao_esperada=None,
 ):
     titulo = extrair_titulo_mensagem(
         texto
@@ -295,7 +296,8 @@ def salvar_mensagem_final(
 
     try:
         return _persistir_mensagem(conexao, id_fila, texto, titulo_ia,
-                                   titulo_ia_provedor, titulo_final, titulo_origem)
+                                   titulo_ia_provedor, titulo_final, titulo_origem,
+                                   contexto_esperado=contexto_esperado, promocao_esperada=promocao_esperada)
     except BaseException:
         conexao.rollback()
         raise
@@ -304,10 +306,25 @@ def salvar_mensagem_final(
 
 
 def _persistir_mensagem(conexao, id_fila, texto, titulo_ia,
-                       titulo_ia_provedor, titulo_final, titulo_origem):
+                       titulo_ia_provedor, titulo_final, titulo_origem,
+                       *, contexto_esperado=None, promocao_esperada=None):
     cursor = conexao.cursor()
     cursor.execute("BEGIN IMMEDIATE")
     garantir_seguranca_operacional(conexao=conexao)
+    from validacao_comercial import validar_fila
+    elegivel, _, contexto_atual = validar_fila(CAMINHO_BANCO, id_fila, conexao=conexao)
+    if not elegivel or contexto_esperado is not None and contexto_atual != contexto_esperado:
+        conexao.rollback()
+        return False
+    atual = cursor.execute("""SELECT id,categoria,termo,produto,preco,product_id,item_id,
+        affiliate_url,opportunity_score,status FROM main.fila_publicacao WHERE id=?""", (id_fila,)).fetchone()
+    if promocao_esperada is not None and atual != tuple(promocao_esperada):
+        conexao.rollback()
+        return False
+    from seguranca_publicacao import validar_prova_afiliado_fila
+    if not validar_prova_afiliado_fila(id_fila, mensagem=texto, conexao=conexao)[0]:
+        conexao.rollback()
+        return False
     cursor.execute("""
         UPDATE fila_publicacao
 
@@ -565,6 +582,9 @@ def montar_bloco_cupons(
 # ============================================================
 
 def gerar_texto(promocao):
+    from validacao_comercial import validar_fila
+    if not validar_fila(CAMINHO_BANCO, promocao[0])[0]:
+        return None
     (
         id_fila,
         categoria,
@@ -624,14 +644,8 @@ def gerar_texto(promocao):
             not usou_fallback
         )
 
-    except Exception as erro:
-        print(
-            "\n⚠️ LLM Router deu erro:"
-        )
-
-        print(
-            erro
-        )
+    except Exception:
+        print("\n⚠️ LLM Router indisponível; usando fallback Python.")
 
         chamada = GANCHO_FALLBACK
 
@@ -741,6 +755,12 @@ def executar():
 
         return
 
+    from validacao_comercial import validar_fila
+    elegivel, _, contexto_esperado = validar_fila(CAMINHO_BANCO, id_escolhido)
+    if not elegivel:
+        print("Triagem comercial bloqueou a preparação.")
+        return
+
     resultado = gerar_texto(
         promocao
     )
@@ -832,7 +852,9 @@ def executar():
 
     salvo = salvar_mensagem_final(
         id_fila,
-        texto
+        texto,
+        contexto_esperado=contexto_esperado,
+        promocao_esperada=promocao,
     )
 
     if salvo:

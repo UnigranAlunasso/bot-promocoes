@@ -125,6 +125,135 @@ class PersistenciaObservacoesTest(unittest.TestCase):
         self.assertFalse(r["publicacao_autorizada"])
         self.assertFalse(queda["republicacao_autorizada"])
 
+    def test_pacote_comercial_junta_provas_e_historico_sem_flags_ou_provas_externas(self):
+        oferta, provas = copy.deepcopy((self.oferta, self.evidencias))
+        oferta.update(aprovacao_humana=True, publicacao_autorizada=True, campo_privado="nao-copiar-ficticio")
+        antes = copy.deepcopy((oferta, provas))
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            self.capturar(repo, 7, 149.9)
+            self.capturar(repo, 2, 159.9)
+            pacote = repo.preparar_pacote_comercial(oferta, evidencias=provas, agora=self.agora)
+            self.assertEqual(set(pacote), {"oferta", "evidencias"})
+            self.assertEqual(set(pacote["evidencias"]), {"item", "vendedor", "historico"})
+            self.assertEqual(len(pacote["evidencias"]["historico"]["dados"]["observacoes"]), 2)
+            self.assertEqual(len(repo.listar(self.oferta, grau_verificacao="COMERCIAL_VERIFICADO")), 3)
+            self.assertNotIn("aprovacao_humana", pacote["oferta"])
+            self.assertNotIn("publicacao_autorizada", pacote["oferta"])
+            self.assertNotIn("campo_privado", pacote["oferta"])
+            dedup = copy.deepcopy(self.evidencias["deduplicacao"])
+            t = self.c.avaliar_oferta_coletada(pacote["oferta"],
+                evidencias={**pacote["evidencias"], "deduplicacao": dedup}, agora=self.agora, data_operacional=self.f.t.dia)
+            self.assertEqual(t["estado"], "ELEGIVEL_PARA_APROVACAO", t)
+            self.assertFalse(t["aprovacao_humana"])
+            self.assertFalse(t["publicacao_autorizada"])
+        self.assertEqual((oferta, provas), antes)
+
+    def test_pacote_replay_nao_conta_a_captura_atual_como_preco_historico(self):
+        provas = copy.deepcopy(self.evidencias)
+        provas["item"]["consultado_em"] = (self.agora - timedelta(minutes=1)).isoformat()
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            self.capturar(repo, 7, 149.9)
+            self.capturar(repo, 2, 159.9)
+            a = repo.preparar_pacote_comercial(self.oferta, evidencias=provas, agora=self.agora)
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            b = repo.preparar_pacote_comercial(self.oferta, evidencias=provas, agora=self.agora)
+            self.assertEqual(a, b)
+            self.assertEqual(b["oferta"]["observado_em"], provas["item"]["consultado_em"])
+            self.assertEqual(len(b["evidencias"]["historico"]["dados"]["observacoes"]), 2)
+            self.assertEqual(len(repo.listar(self.oferta, grau_verificacao="COMERCIAL_VERIFICADO")), 3)
+
+    def test_pacote_incompleto_guarda_so_observado_sem_aceitar_historico_fornecido(self):
+        provas = copy.deepcopy(self.evidencias)
+        del provas["item"]["dados"]["available_quantity"]
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            pacote = repo.preparar_pacote_comercial(self.oferta, evidencias=provas, agora=self.agora)
+            self.assertFalse(pacote["evidencias"]["historico"]["verificado"])
+            self.assertEqual(repo.listar(self.oferta, grau_verificacao="COMERCIAL_VERIFICADO"), [])
+            self.assertEqual(len(repo.listar(self.oferta, grau_verificacao="OBSERVADO")), 1)
+            t = self.c.avaliar_oferta_coletada(pacote["oferta"], evidencias=pacote["evidencias"], agora=self.agora)
+            self.assertEqual(t["estado"], "PENDENTE_VERIFICACAO")
+            self.assertFalse(t["publicacao_autorizada"])
+
+    def test_pacote_conflitante_faz_rollback_sem_sobrescrever_capturas(self):
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            self.capturar(repo, 7, 149.9)
+            self.capturar(repo, 2, 159.9)
+            self.capturar(repo, 0, 199.9)
+            antes = repo.listar(self.oferta, grau_verificacao="COMERCIAL_VERIFICADO")
+            with self.assertRaisesRegex(ValueError, "^observacao_conflitante$"):
+                repo.preparar_pacote_comercial(self.oferta, evidencias=self.evidencias, agora=self.agora)
+            self.assertFalse(repo._conexao.in_transaction)
+            self.assertEqual(repo.listar(self.oferta, grau_verificacao="COMERCIAL_VERIFICADO"), antes)
+
+    def test_pacote_nao_usa_conexao_pre_aberta_durante_perfil_ativo(self):
+        perfil = importlib.import_module("perfil_coleta")
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            sql = []
+            repo._conexao.set_trace_callback(sql.append)
+            with patch.object(perfil, "obter_perfil", return_value=object()):
+                with self.assertRaisesRegex(ValueError, "^persistencia_durante_coleta_bloqueada$"):
+                    repo.preparar_pacote_comercial(self.oferta, evidencias=self.evidencias, agora=self.agora)
+            self.assertEqual(sql, [])
+
+    def test_pacote_invalido_falha_antes_de_iniciar_transacao(self):
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            sql = []
+            repo._conexao.set_trace_callback(sql.append)
+            with self.assertRaisesRegex(ValueError, "^observacao_preco_invalida$"):
+                repo.preparar_pacote_comercial(dict(self.oferta, preco=-1), evidencias=self.evidencias, agora=self.agora)
+            self.assertEqual(sql, [])
+
+    def test_formacao_do_historico_independe_da_fila_e_respeita_vinte_quatro_horas(self):
+        primeiro = self.agora - timedelta(days=2)
+        # Cada captura usa provas fictícias vigentes naquele instante. Faltar
+        # histórico não impede guardá-la; não se reutilizam provas vencidas.
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            self.assertTrue(self.capturar(repo, 2, 149.9, instante=primeiro))
+            registros = repo.listar(self.oferta, grau_verificacao="COMERCIAL_VERIFICADO")
+            self.assertEqual(len(registros), 1)
+            self.assertIs(registros[0]["verificado"], True)
+            self.assertEqual(self.triagem(repo)["estado"], "PENDENTE_VERIFICACAO")
+
+        # Outra execução, outro dia e o mesmo preço. Um vendedor diferente,
+        # mesmo com provas completas e preço menor, não completa este histórico.
+        with self.p.abrir_historico_isolado(self.raiz) as repo:
+            self.assertTrue(self.capturar(repo, 1, 79.9, alteracoes={"vendedor": 654321}))
+            outro_vendedor = repo.listar(dict(self.oferta, vendedor=654321), grau_verificacao="COMERCIAL_VERIFICADO")
+            self.assertEqual(len(outro_vendedor), 1)  # Exclusão por identidade, não por falta de verificação.
+            self.assertEqual(len(repo.listar(self.oferta, grau_verificacao="COMERCIAL_VERIFICADO")), 1)
+            self.assertTrue(self.capturar(repo, 1, 149.9,
+                instante=primeiro + timedelta(hours=24) - timedelta(seconds=1)))
+            self.assertFalse(repo.construir_evidencia(self.oferta, agora=self.agora)["verificado"])
+            self.assertEqual(self.triagem(repo)["estado"], "PENDENTE_VERIFICACAO")
+            self.assertTrue(self.capturar(repo, 1, 149.9, instante=primeiro + timedelta(hours=24)))
+            self.assertFalse(self.capturar(repo, 1, 149.9, instante=primeiro + timedelta(hours=24)))
+            prova = repo.construir_evidencia(self.oferta, agora=self.agora)
+            self.assertTrue(prova["verificado"])
+            self.assertEqual(len(prova["dados"]["observacoes"]), 3)
+            self.assertEqual({r["seller_id"] for r in prova["dados"]["observacoes"]}, {self.oferta["vendedor"]})
+            self.assertEqual({r["price"] for r in prova["dados"]["observacoes"]}, {149.9})
+            r = self.triagem(repo)
+            self.assertEqual(r["estado"], "ELEGIVEL_PARA_APROVACAO", r)
+            self.assertEqual(r["desconto_historico_percentual"], 20.01)
+            self.assertFalse(r["aprovacao_humana"])
+            self.assertFalse(r["publicacao_autorizada"])
+
+            # O histórico pronto não substitui as provas atuais do anúncio.
+            for nome, campo, motivo in (("item", "available_quantity", "estoque_nao_verificado"),
+                    ("vendedor", "seller_reputation", "vendedor_nao_verificado"),
+                    ("item", "id", "item_nao_verificado")):
+                with self.subTest(campo=campo):
+                    provas = copy.deepcopy(self.evidencias)
+                    provas["historico"] = prova
+                    del provas[nome]["dados"][campo]
+                    bloqueada = self.c.avaliar_oferta_coletada(self.oferta, evidencias=provas,
+                        agora=self.agora, data_operacional=self.f.t.dia)
+                    self.assertEqual(bloqueada["estado"], "PENDENTE_VERIFICACAO", bloqueada)
+                    self.assertIn(motivo, [m["codigo"] for m in bloqueada["motivos"]])
+                    self.assertFalse(bloqueada["publicacao_autorizada"])
+
+        self.assertEqual({p.name for p in self.raiz.iterdir()}, {"observacoes_precos.sqlite3"})
+
     def test_identidades_e_variacoes_diferentes_nao_se_misturam(self):
         with self.p.abrir_historico_isolado(self.raiz) as repo:
             self.capturar(repo, 7, 149.9, verificado=False)

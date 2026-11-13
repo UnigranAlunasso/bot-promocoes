@@ -1,10 +1,13 @@
-import os 
-from dotenv import load_dotenv 
+"""Diagnóstico legado de configuração; não é o orquestrador do bot."""
+import os
 
-load_dotenv() 
 
-client_id = os.getenv("MERCADO_LIVRE_CLIENT_ID")
-redirect_uri = os.getenv("MERCADO_LIVRE_REDIRECT_URI")
+def executar():
+    from dotenv import load_dotenv
+    load_dotenv()
+    print("Client ID carregado:", bool(os.getenv("MERCADO_LIVRE_CLIENT_ID")))
+    print("Redirect URI configurado:", bool(os.getenv("MERCADO_LIVRE_REDIRECT_URI")))
 
-print("Client ID carregado:", bool(client_id))
-print("Redirect URI:", redirect_uri)
+
+if __name__ == "__main__":
+    executar()

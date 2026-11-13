@@ -4,10 +4,12 @@ Não lê configuração e não é chamado pelo radar/perfil de homologação. Re
 o modelo e a comparação de ofertas_catalogo; não implementa regras comerciais.
 """
 from contextlib import contextmanager
-from datetime import timedelta
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tempfile
 
 from ofertas_catalogo import _instante, construir_evidencia_historica, criar_observacao_preco
@@ -16,6 +18,7 @@ from ofertas_catalogo import _instante, construir_evidencia_historica, criar_obs
 _CAMPOS = ("item_id", "product_id", "seller_id", "variation_id", "price", "currency_id", "observado_em",
            "fonte", "verificado", "grau_verificacao", "variacao_verificada", "observacao_id")
 _GRAUS = ("OBSERVADO", "COMERCIAL_VERIFICADO")
+_CAMPOS_OFERTA = ("product_id", "item_id", "nome", "vendedor", "preco", "moeda", "observado_em", "url", "variacao")
 
 
 def _identidade(oferta):
@@ -61,21 +64,52 @@ class _HistoricoIsolado:
     def registrar(self, oferta, *, evidencias=None, agora=None):
         """Insere uma captura nova; replay idêntico é inócuo, conflito bloqueia."""
         registro = criar_observacao_preco(oferta, evidencias=evidencias, agora=agora)
-        valores = tuple(registro[k] for k in _CAMPOS)
         # A conexão pertence somente a este contexto, sem trabalho do chamador.
         with self._conexao:
-            cursor = self._conexao.execute(
-                f"INSERT INTO observacoes_preco ({', '.join(_CAMPOS)}) "
-                f"VALUES ({', '.join('?' for _ in _CAMPOS)}) "
-                "ON CONFLICT(observacao_id) DO NOTHING", valores)
-            if cursor.rowcount == 1:
-                return True
-            anterior = self._conexao.execute(
-                f"SELECT {', '.join(_CAMPOS)} FROM observacoes_preco WHERE observacao_id = ?",
-                (registro["observacao_id"],)).fetchone()
-            if anterior != valores:
-                raise ValueError("observacao_conflitante")
-            return False
+            return self._registrar_registro(registro)
+
+    def _registrar_registro(self, registro):
+        valores = tuple(registro[k] for k in _CAMPOS)
+        cursor = self._conexao.execute(
+            f"INSERT INTO observacoes_preco ({', '.join(_CAMPOS)}) "
+            f"VALUES ({', '.join('?' for _ in _CAMPOS)}) "
+            "ON CONFLICT(observacao_id) DO NOTHING", valores)
+        if cursor.rowcount == 1:
+            return True
+        anterior = self._conexao.execute(
+            f"SELECT {', '.join(_CAMPOS)} FROM observacoes_preco WHERE observacao_id = ?",
+            (registro["observacao_id"],)).fetchone()
+        if anterior != valores:
+            raise ValueError("observacao_conflitante")
+        return False
+
+    def preparar_pacote_comercial(self, oferta, *, evidencias=None, agora=None):
+        """Persiste captura e junta histórico anterior às provas atuais.
+
+        Fronteira interna de chamador confiável, depois de encerrar a coleta.
+        Recebe projeções do cliente protegido, nunca JSON externo como prova.
+        Não instala fornecedor operacional, deduplicação ou aprovação humana.
+        """
+        perfil = sys.modules.get("perfil_coleta")
+        if perfil is not None:
+            obter = getattr(perfil, "obter_perfil", None)
+            if not callable(obter) or obter() is not None:
+                raise ValueError("persistencia_durante_coleta_bloqueada")
+        origem = oferta if isinstance(oferta, dict) else {}
+        oferta = {k: deepcopy(origem[k]) for k in _CAMPOS_OFERTA if k in origem}
+        origem_provas = evidencias if isinstance(evidencias, dict) else {}
+        provas = {k: deepcopy(origem_provas[k]) for k in ("item", "vendedor") if k in origem_provas}
+        momento = agora if agora is not None else datetime.now(timezone.utc)
+        registro = criar_observacao_preco(oferta, evidencias=provas, agora=momento)
+        # O instante é o da captura/prova do preço, não o de um replay posterior.
+        # Isso exclui também uma captura atual já persistida numa execução anterior.
+        oferta["observado_em"] = registro["observado_em"]
+        with self._conexao:
+            self._conexao.execute("BEGIN IMMEDIATE")
+            provas["historico"] = self.construir_evidencia(oferta, agora=momento)
+            self._registrar_registro(registro)
+            pacote = dict(oferta=oferta, evidencias=provas)
+        return pacote
 
     def _consultar(self, oferta, grau, *, janela=None):
         if grau not in _GRAUS:

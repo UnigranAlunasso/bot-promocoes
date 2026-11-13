@@ -57,6 +57,15 @@ class TriagemComercialTest(unittest.TestCase):
         del self.evidencias["item"]["dados"]["available_quantity"]
         self.conferir("PENDENTE_VERIFICACAO", "estoque_nao_verificado")
 
+    def test_escopo_de_estoque_desconhecido_nao_e_confirmado_por_quantidade_positiva(self):
+        self.oferta["estoque_verificado"] = True  # Flag da oferta não sobrepõe a prova.
+        for escopo in (False, None, "true", 1):
+            with self.subTest(tipo=type(escopo).__name__):
+                self.evidencias["item"]["estoque_verificado"] = escopo
+                self.conferir("PENDENTE_VERIFICACAO", "estoque_nao_verificado")
+                s = self.c.criar_observacao_preco(self.oferta, evidencias=self.evidencias, agora=self.agora)
+                self.assertEqual(s["grau_verificacao"], "OBSERVADO")
+
     def test_sem_historico_nao_afirma_desconto(self):
         del self.evidencias["historico"]
         r = self.conferir("PENDENTE_VERIFICACAO", "historico_insuficiente")
@@ -103,6 +112,55 @@ class TriagemComercialTest(unittest.TestCase):
     def test_reputacao_desconhecida_nao_e_aprovacao(self):
         self.evidencias["vendedor"]["dados"]["seller_reputation"]["level_id"] = "desconhecida"
         self.conferir("PENDENTE_VERIFICACAO", "vendedor_nao_verificado")
+
+    def test_reputacao_conhecida_fora_da_politica_nao_e_dado_ausente(self):
+        for nivel in ("3_yellow", "4_light_green"):
+            self.evidencias["vendedor"]["dados"]["seller_reputation"]["level_id"] = nivel
+            with self.subTest(nivel=nivel):
+                r = self.conferir("PENDENTE_VERIFICACAO", "reputacao_fora_da_politica")
+                self.assertNotIn("vendedor_nao_verificado", [m["codigo"] for m in r["motivos"]])
+                self.assertFalse(r["pode_solicitar_aprovacao"])
+                s = self.c.criar_observacao_preco(self.oferta, evidencias=self.evidencias, agora=self.agora)
+                self.assertEqual(s["grau_verificacao"], "OBSERVADO")
+                self.assertFalse(s["verificado"])
+
+    def test_reputacao_fora_da_politica_coexiste_com_dados_ausentes(self):
+        original = copy.deepcopy(self.evidencias["vendedor"]["dados"])
+        for campo in ("id", "status"):
+            dados = copy.deepcopy(original)
+            dados["seller_reputation"]["level_id"] = "4_light_green"
+            del dados[campo]
+            self.evidencias["vendedor"]["dados"] = dados
+            with self.subTest(campo=campo):
+                r = self.conferir("PENDENTE_VERIFICACAO", "reputacao_fora_da_politica")
+                self.assertIn("vendedor_nao_verificado", [m["codigo"] for m in r["motivos"]])
+
+    def test_reputacao_ausente_ou_desconhecida_nao_vira_fora_da_politica(self):
+        for nivel in (None, "desconhecida"):
+            self.evidencias["vendedor"]["dados"]["seller_reputation"] = {"level_id": nivel}
+            with self.subTest(nivel=nivel):
+                r = self.conferir("PENDENTE_VERIFICACAO", "vendedor_nao_verificado")
+                self.assertNotIn("reputacao_fora_da_politica", [m["codigo"] for m in r["motivos"]])
+
+    def test_nivel_real_conhecido_insuficiente_tem_motivo_de_politica(self):
+        self.evidencias["vendedor"]["dados"]["seller_reputation"]["real_level"] = "yellow"
+        r = self.conferir("PENDENTE_VERIFICACAO", "reputacao_fora_da_politica")
+        self.assertNotIn("vendedor_nao_verificado", [m["codigo"] for m in r["motivos"]])
+
+    def test_risco_ou_inatividade_preservam_rejeicao_com_reputacao_conhecida(self):
+        dados = self.evidencias["vendedor"]["dados"]
+        dados["seller_reputation"]["level_id"] = "4_light_green"
+        for status, real in (("active", "red"), ("inactive", "green")):
+            dados["status"]["site_status"] = status
+            dados["seller_reputation"]["real_level"] = real
+            with self.subTest(status=status, real=real):
+                self.conferir("REJEITADA", "vendedor_risco")
+
+    def test_reputacao_atestada_desatualizada_continua_nao_verificada(self):
+        self.evidencias["vendedor"]["dados"]["seller_reputation"]["level_id"] = "4_light_green"
+        self.evidencias["vendedor"]["consultado_em"] = (self.agora - timedelta(hours=1)).isoformat()
+        r = self.conferir("PENDENTE_VERIFICACAO", "vendedor_nao_verificado")
+        self.assertNotIn("reputacao_fora_da_politica", [m["codigo"] for m in r["motivos"]])
 
     def test_estoque_zero_e_rejeitado(self):
         self.evidencias["item"]["dados"]["available_quantity"] = 0

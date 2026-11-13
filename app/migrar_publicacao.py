@@ -26,6 +26,8 @@ def criar_backup_sqlite(
         caminho_banco
     )
     if conexao_origem is not None:
+        if conexao_origem.in_transaction:
+            raise ValueError("Backup exige conexão sem transação pendente; finalize o trabalho do chamador explicitamente.")
         validar_conexao_banco(conexao_origem, origem)
     destino = Path(
         caminho_backup

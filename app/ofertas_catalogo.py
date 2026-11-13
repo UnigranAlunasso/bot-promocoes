@@ -50,6 +50,7 @@ _MOTIVOS_TRIAGEM = {
     "identidade_invalida": "Identificador de anúncio ou produto em formato incompatível.",
     "identidade_nao_verificada": "Falta identificação do anúncio ou produto.",
     "vendedor_nao_verificado": "Identidade, situação ou reputação do vendedor não comprovadas no perfil reconhecido.",
+    "reputacao_fora_da_politica": "Reputação conhecida não atende à política: exige-se level_id=5_green e nível real compatível.",
     "vendedor_divergente": "O vendedor consultado não corresponde ao vendedor da oferta.",
     "vendedor_risco": "A evidência do vendedor indica reputação de risco ou conta inativa.",
     "item_nao_verificado": "Faltam detalhes atuais e verificáveis do anúncio.",
@@ -275,6 +276,12 @@ def avaliar_oferta_coletada(oferta, *, evidencias=None, agora=None, data_operaci
     variacao_id = variacao.get("id") if isinstance(variacao, dict) else None
     motivo_detalhes = None
     item = prova("item", "items")
+    if (item is not None and "estoque_verificado" in evidencias["item"]
+            and evidencias["item"]["estoque_verificado"] is not True):
+        # HTTP 200 e quantidade pública/referencial não provam o escopo do
+        # estoque. Perfis confiáveis anteriores sem este marcador mantêm seu
+        # contrato; campos da própria oferta não podem sobrepor a evidência.
+        pendencias.append("estoque_nao_verificado")
     campos = ("id", "catalog_product_id", "seller_id", "price", "currency_id", "status", "available_quantity", "variations")
     if item is None:
         pendencias.extend(("item_nao_verificado", "estoque_nao_verificado", "variacao_nao_verificada"))
@@ -313,9 +320,15 @@ def avaliar_oferta_coletada(oferta, *, evidencias=None, agora=None, data_operaci
             rejeicoes.append("vendedor_divergente")
         if nivel in ("1_red", "2_orange") or real in ("red", "orange") or status in ("inactive", "blocked", "suspended"):
             rejeicoes.append("vendedor_risco")
-        elif (nivel != "5_green" or status != "active"
-                or isinstance(reputacao, dict) and "real_level" in reputacao and real not in ("green", "light_green")):
-            pendencias.append("vendedor_nao_verificado")
+        else:
+            # Conhecer um nível não significa que ele atende à política.
+            # Os mesmos perfis continuam bloqueados; só o diagnóstico muda.
+            if nivel in ("3_yellow", "4_light_green") or real == "yellow":
+                pendencias.append("reputacao_fora_da_politica")
+            if (nivel not in ("3_yellow", "4_light_green", "5_green") or status != "active"
+                    or isinstance(reputacao, dict) and "real_level" in reputacao
+                    and real not in ("yellow", "green", "light_green")):
+                pendencias.append("vendedor_nao_verificado")
 
     historico = prova("historico", "offers")
     registros = historico.get("observacoes") if historico is not None else None

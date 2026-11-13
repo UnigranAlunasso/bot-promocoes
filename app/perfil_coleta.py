@@ -534,6 +534,11 @@ class PerfilColeta:
                 dados = self.json(resposta, "evidencia_item" if tipo == "item" else "evidencia_vendedor")
                 cache[identificador] = dict(verificado=True, fonte="items" if tipo == "item" else "users",
                     consultado_em=datetime.now(timezone.utc).isoformat(), dados=self._projetar_evidencia(tipo, dados))
+                if tipo == "item":
+                    # O perfil não comprova que o token pertence ao vendedor.
+                    # Quantidades retornadas podem ser referenciais; não são
+                    # evidência independente de estoque, mesmo com HTTP 200.
+                    cache[identificador]["estoque_verificado"] = False
             return deepcopy(cache[identificador])
         vistos = set()
         for oferta in self.ofertas:

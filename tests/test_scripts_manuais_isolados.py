@@ -230,10 +230,6 @@ class ScriptsManuaisIsoladosTest(unittest.TestCase):
 
     def test_scripts_telegram_tratam_falha_de_transporte(self):
         dotenv = DotenvMock()
-        seguranca = types.ModuleType("seguranca_publicacao")
-        seguranca.modo_simulacao = lambda: True
-        seguranca.publicacao_ativa = lambda: False
-        seguranca.registrar_teste_tecnico = lambda *args, **kwargs: None
 
         namespace = carregar(
             "testar_permissoes_telegram.py",
@@ -242,16 +238,9 @@ class ScriptsManuaisIsoladosTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(namespace["testar"]())
 
-        namespace = carregar(
-            "testar_envio_telegram.py",
-            {
-                "dotenv": dotenv,
-                "httpx": HttpMock(erro=True),
-                "seguranca_publicacao": seguranca,
-            },
-        )
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(namespace["enviar_teste"]("ENVIAR_TESTE"))
+        # O transporte técnico é exercitado com configuração válida e cadeia
+        # real em test_telegram_tecnico_isolado. O stub antigo parava no formato
+        # do token/destino, antes de HTTP, e não comprovava falha de transporte.
 
         namespace = carregar(
             "descobrir_chat_id.py",

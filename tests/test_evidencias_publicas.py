@@ -58,6 +58,19 @@ class EvidenciasPublicasTest(unittest.TestCase):
         self.assertIn("vendedor_nao_verificado", self.motivos(o))
         self.assertEqual(o["triagem_comercial"]["estado"], "PENDENTE_VERIFICACAO")
 
+    def test_tres_vendedores_conhecidos_distinguem_politica_de_dados_ausentes(self):
+        for vendedor in (101, 102):
+            self.e.vendedores[vendedor]["seller_reputation"]["level_id"] = "4_light_green"
+        r = self.executar()
+        self.assertTrue(r["sucesso"])
+        self.assertEqual(r["requisicoes"], 8)
+        for indice, o in enumerate(r["ofertas"]):
+            motivos = self.motivos(o)
+            self.assertEqual(o["triagem_comercial"]["estado"], "PENDENTE_VERIFICACAO")
+            self.assertNotIn("vendedor_nao_verificado", motivos)
+            self.assertEqual("reputacao_fora_da_politica" in motivos, indice > 0)
+            self.assertTrue({"estoque_nao_verificado", "variacao_nao_verificada", "historico_insuficiente"}.issubset(motivos))
+
     def test_vendedor_inativo_e_rejeitado(self):
         self.e.vendedores[100]["status"]["site_status"] = "inactive"
         o = self.executar()["ofertas"][0]

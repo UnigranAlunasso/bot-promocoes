@@ -82,6 +82,13 @@ indica resposta HTTP 200/objeto recebida pela rota controlada, não completude
 dos campos ou aprovação comercial. A triagem ainda verifica os dados. Contato,
 endereço, nickname, tokens, descrições e demais campos livres não são retornados.
 
+O envelope de anúncio também contém `estoque_verificado=false`: o perfil não
+comprova propriedade do token nem o escopo da quantidade, que pode ser
+referencial. Um número positivo continua informado, sem virar prova de estoque
+ou snapshot comercial verificado. Essa marca é definida pela aplicação, não
+aceita da resposta HTTP ou de uma flag na oferta. Veja a
+[junção offline com o histórico e o procedimento futuro](triagem_comercial.md#junção-interna-de-coleta-provas-e-histórico).
+
 Os detalhes preservam IDs, status, preço/moeda e estoque informados. Variações
 preservam somente ID, preço/estoque e produto associados, quando fornecidos.
 Listas inválidas ou com mais de 100 variações são omitidas e exigem verificação;

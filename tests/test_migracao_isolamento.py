@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import test_migracao_indice_fila as fixtures
+from suporte_publicacao_isolada import preparar_comercial_isolado
 
 
 class MigracaoIsolamentoTest(unittest.TestCase):
@@ -287,10 +288,14 @@ class MigracaoIsolamentoTest(unittest.TestCase):
                 self.assertEqual(self.f.executar_cli(caminho, backup=f"insercao-antes-{collation}.db"), 0)
                 self.f.fila.CAMINHO_BANCO = caminho
                 self.assertEqual(self.f.fila.candidato_ja_existe("mlb123", data_operacional="2026-11-10"), existe)
-                inseriu = self.f.fila.salvar_candidato_fila(categoria="teste", termo="teste", product_id="PROD1", item_id="mlb123",
-                                                         produto="Sintético", preco=100, trend_score=1, deal_score=1, confianca=1,
-                                                         opportunity_score=1, data_operacional="2026-11-10")
-                self.assertEqual(inseriu, not existe)
+                # A admissão agora também exige identidade comercial canônica.
+                # A consulta acima mantém a prova das collations legadas.
+                with preparar_comercial_isolado(caminho, [dict(product_id="MLB999", item_id="MLB789",
+                                                               produto="Sintético", preco=100)]):
+                    inseriu = self.f.fila.salvar_candidato_fila(categoria="teste", termo="teste", product_id="MLB999", item_id="MLB789",
+                                                             produto="Sintético", preco=100, trend_score=1, deal_score=1, confianca=1,
+                                                             opportunity_score=1, data_operacional="2026-11-10")
+                self.assertTrue(inseriu)
 
     def test_unique_incompativel_adicionado_apos_migracao_bloqueia_consumidores(self):
         caminho = self.f.criar_legado()

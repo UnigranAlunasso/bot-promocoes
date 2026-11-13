@@ -3109,8 +3109,7 @@ def executar_radar(*, homologacao=None):
 
             else:
                 print(
-                    "Status: ♻️ JÁ ESTAVA NA FILA "
-                    "HOJE"
+                    "Status: 🔒 NÃO ADMITIDA — duplicidade ou triagem comercial bloqueada."
                 )
 
         else:

@@ -47,6 +47,63 @@ de terminal e rejeição não produzem autorização de envio.
 A CLI atual não autentica individualmente o operador. O nome fictício do teste
 não cria essa capacidade. Aprovação remota autenticada continua pendente.
 
+## Passagem pela triagem e histórico conservadores
+
+O ensaio reaproveita também `ofertas_catalogo` e `persistencia_observacoes`.
+O helper `triagem_sintetica` usa as funções de coleta já existentes e a mesma
+normalização `PerfilColeta.observar`, sem criar outro radar ou ativar outro
+cliente. Tudo permanece sob HTTP falso e a barreira externa do teste.
+
+O cenário completo fornece explicitamente item ativo sem variações, vendedor
+ativo `5_green` e dois snapshots comerciais fictícios, de sete e dois dias
+antes. Os snapshots passam pelo armazenamento SQLite temporário e pelo
+comparador existentes. A deduplicação é consultada na fila temporária. Os dados
+não são amostras reais nem inferências a partir de outros vendedores.
+
+Três regressões acrescentam somente a ligação entre essas etapas no ensaio:
+
+- Oferta coletada sem evidências: triagem `PENDENTE_VERIFICACAO`, sem permissão
+  de solicitar aprovação. O autorizador existente recusa esse estado por
+  status; nenhum candidato é inserido e não há gerador, confirmação ou envio.
+- Oferta sintética elegível: passa pelo afiliado e geração de mensagem já
+  testados e chega à confirmação da mensagem/destino. Responder `CANCELAR`
+  não cria reserva nem publicação confirmada.
+- A mesma oferta elegível, com confirmação específica: reutiliza integralmente
+  `exigir_ciclo_completo`, incluindo recibo falso, confirmação/auditoria/métricas
+  temporárias e bloqueio da segunda tentativa. Nenhum publicador foi duplicado.
+
+A triagem agora é obrigatória no fluxo operacional: `validacao_comercial`
+reutiliza `avaliar_oferta_coletada` antes de inserir na fila, revalidar, gerar ou
+registrar afiliado e mensagem, reservar e iniciar envio. O adaptador confere
+novamente imediatamente antes do transporte. Ranking, status legado e flags
+na oferta não substituem evidências independentes. Sem fonte confiável,
+a operação fica bloqueada; `obter_evidencias_confiaveis` retorna `None` por
+padrão. Nenhuma aquisição real foi habilitada nesta integração.
+
+Os testes substituem somente essa fonte por snapshots fictícios congelados em
+memória; o validador comercial permanece real. A deduplicação é consultada no
+SQLite temporário, desconsiderando somente a própria linha durante revalidação.
+Dentro das transações é usada a mesma conexão, sem confirmar trabalho alheio.
+
+A reserva vincula em memória os fatos comerciais aprovados ao token já
+existente. Preço, identidade, estoque, vendedor ou histórico diferentes exigem
+nova aprovação, assim como alteração de mensagem ou destino. Reconsultar os
+mesmos fatos não invalida a aprovação; evidências devem continuar dentro dos
+15 minutos e o vínculo também expira em 15 minutos. Não foram adicionadas
+tabelas ou evidências na fila. Reiniciar o processo perde esse vínculo e
+bloqueia o envio da reserva: é necessária revisão pelo fluxo existente e nova
+aprovação. Reservas antigas não ganham autorização automaticamente.
+
+Depois de um envio, registrar o recibo e reconciliar resultados incertos
+continua independente da validade comercial posterior. Vencimento após a ação
+externa não pode apagar seu registro nem autorizar repetição.
+
+Continuam separados: coleta de homologação sem persistência/IA/envio,
+armazenamento experimental restrito a temporários e fluxo de publicação
+existente. A falta de acesso autorizado a detalhes/estoque/variação impede
+obter evidências reais completas. Afiliados, provedores de texto e canal/destino
+Telegram reais ainda exigem homologação e autorização próprias.
+
 ## Resultados de falha
 
 | Situação | Estado/resultado esperado |
@@ -74,6 +131,12 @@ Somente o ciclo integrado:
 .\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_ciclo_completo.py -b -v
 ```
 
+Travas operacionais e caminhos alternativos, também inteiramente sintéticos:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_triagem_operacional.py -b -v
+```
+
 Regressões aprovadas e ciclo, sem descobrir os scripts operacionais/manuais:
 
 ```powershell
@@ -84,9 +147,11 @@ Regressões aprovadas e ciclo, sem descobrir os scripts operacionais/manuais:
 
 O perfil de item reconhecido exige BRL, preço positivo finito, identidade de
 produto/item/vendedor consistente, status ativo, estoque comprovado e nenhuma
-variação não selecionada. Vendedor verificado aqui significa identidade, não
-análise de reputação. Perfis de variação desconhecidos são bloqueados para
-revisão, sem adivinhar a escolha do comprador.
+variação não selecionada. Além da revalidação legada de identidade, a triagem
+exige vendedor ativo com reputação `5_green`, evidências atuais e histórico
+comparável em dois dias separados por pelo menos 24 horas, dentro de 30 dias,
+com queda frente ao menor preço anterior. Perfis de variação desconhecidos são
+bloqueados para revisão, sem adivinhar a escolha do comprador.
 
 Ainda precisam de homologação os formatos/permissões reais do Mercado Livre,
 o gerador de afiliados Edge/CDP, o SDK e os provedores reais, a autorização do

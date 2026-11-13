@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import logging
 
 import httpx
 from dotenv import load_dotenv
@@ -132,6 +133,8 @@ def enviar_para_telegram(
         TELEGRAM_CHAT_ID,
         token_reserva,
         bloqueio,
+        mensagem=mensagem,
+        consumir=True,
     )
     if not autorizado:
         raise RuntimeError("Envio ao Telegram bloqueado: " + motivo)
@@ -152,26 +155,29 @@ def enviar_para_telegram(
         "sendMessage"
     )
 
-    resposta = httpx.post(
-        url,
-        data={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": mensagem
-        },
-        timeout=15
-    )
-
-    dados = resposta.json()
+    nivel_logging = logging.root.manager.disable
+    logging.disable(max(nivel_logging, logging.CRITICAL))
+    try:
+        try:
+            resposta = httpx.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": mensagem},
+                timeout=15, trust_env=False, follow_redirects=False)
+        except Exception:
+            # A URL da API contém credencial. Não propagar a exceção original.
+            raise RuntimeError("telegram_transporte_inconclusivo") from None
+        status = resposta.status_code
+        if type(status) is not int or not 100 <= status <= 599:
+            raise RuntimeError("telegram_status_invalido")
+        if status != 200:
+            raise RuntimeError(f"telegram_http_{status}")
+        try:
+            dados = resposta.json()
+        except Exception:
+            raise RuntimeError("telegram_resposta_invalida") from None
+    finally:
+        logging.disable(nivel_logging)
 
     if not isinstance(dados, dict) or dados.get("ok") is not True:
-        descricao = dados.get(
-            "description",
-            "Erro desconhecido."
-        ) if isinstance(dados, dict) else "Resposta inválida."
-
-        raise RuntimeError(
-            f"Telegram respondeu: {descricao}"
-        )
+        raise RuntimeError("telegram_recibo_nao_confirmado")
 
     resultado = dados.get("result")
     if (not isinstance(resultado, dict) or type(resultado.get("message_id")) is not int
