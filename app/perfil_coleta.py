@@ -20,7 +20,7 @@ import weakref
 import zlib
 from urllib.parse import parse_qsl, urlsplit
 
-from ofertas_catalogo import avaliar_oferta_coletada, preco_catalogo_valido
+from ofertas_catalogo import avaliar_oferta_coletada, preco_catalogo_valido, priorizar_candidatos
 
 _ATUAL = ContextVar("perfil_coleta", default=None)
 _REDE = ContextVar("rede_coleta_aprovada", default=False)
@@ -123,6 +123,7 @@ class PerfilColeta:
         self.evidencias_publicas = evidencias_publicas
         self._rotas_evidencias = set()
         self._cache_itens, self._cache_vendedores = {}, {}
+        self._lojas_oficiais = {}
 
     def falhar(self, motivo):
         self.motivo = self.motivo or motivo
@@ -580,6 +581,9 @@ class PerfilColeta:
         self.rejeitadas += len(ofertas) - len(validas)
         instante = datetime.now(timezone.utc).isoformat()
         for oferta in validas:
+            loja = oferta.get("official_store_id")
+            if type(loja) is int and loja > 0:
+                self._lojas_oficiais[oferta["item_id"]] = loja
             nome = ''.join(c for c in produto["name"] if ord(c) >= 32).replace(self._token, "[REMOVIDO]")[:200]
             normalizada = dict(product_id=produto["id"], item_id=oferta["item_id"],
                 nome=nome, vendedor=oferta["seller_id"], preco=oferta["price"], moeda=oferta["currency_id"],
@@ -594,9 +598,20 @@ class PerfilColeta:
             self.ofertas.append(normalizada)
 
     def resumo(self):
+        provas = {o["item_id"]: {"vendedor": self._cache_vendedores.get(o["vendedor"])} for o in self.ofertas}
+        # Só o lote já obtido; sem novos GETs, SQLite ou classificação de
+        # estoque. Reputação vem do cache protegido, nunca da própria oferta.
+        entradas = [{**o, "_indice_coleta": i} for i, o in enumerate(self.ofertas)]
+        priorizadas = priorizar_candidatos(self.termo, entradas, evidencias_por_item=provas,
+            lojas_oficiais_por_item=self._lojas_oficiais) if self.ofertas else []
+        # Preservar a API existente: ofertas continua na ordem da coleta.
+        # Só a interface de revisão consome a permutação explícita, sem IDs
+        # ambíguos quando o mesmo anúncio aparece mais de uma vez no lote.
+        ordem = [o.pop("_indice_coleta") for o in priorizadas]
+        ofertas = [o for _, o in sorted(zip(ordem, priorizadas))]
         resultado = dict(perfil="homologacao_coleta", sucesso=self.motivo is None,
             estado="interrompida" if self.motivo else "concluida" if self.ofertas else "vazia",
-            motivo=self.motivo, termo=self.termo, ofertas=self.ofertas,
+            motivo=self.motivo, termo=self.termo, ofertas=ofertas, ordem_revisao=ordem,
             etapa=self.etapa, http_status=self.http_status, endpoint=self.endpoint,
             erro_provedor=self.erro_provedor,
             requisicoes=self.requisicoes, categorias_examinadas=len(self.categorias),

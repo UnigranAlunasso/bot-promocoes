@@ -96,16 +96,8 @@ def garantir_colunas_mensagem():
 # ============================================================
 
 def formatar_preco(valor):
-    if valor is None:
-        return "-"
-
-    preco = f"{valor:,.2f}"
-
-    preco = preco.replace(",", "X")
-    preco = preco.replace(".", ",")
-    preco = preco.replace("X", ".")
-
-    return f"R$ {preco}"
+    from mensagens_publicacao import formatar_preco as formatar
+    return formatar(valor)
 
 
 # ============================================================
@@ -308,51 +300,10 @@ def salvar_mensagem_final(
 def _persistir_mensagem(conexao, id_fila, texto, titulo_ia,
                        titulo_ia_provedor, titulo_final, titulo_origem,
                        *, contexto_esperado=None, promocao_esperada=None):
-    cursor = conexao.cursor()
-    cursor.execute("BEGIN IMMEDIATE")
-    garantir_seguranca_operacional(conexao=conexao)
-    from validacao_comercial import validar_fila
-    elegivel, _, contexto_atual = validar_fila(CAMINHO_BANCO, id_fila, conexao=conexao)
-    if not elegivel or contexto_esperado is not None and contexto_atual != contexto_esperado:
-        conexao.rollback()
-        return False
-    atual = cursor.execute("""SELECT id,categoria,termo,produto,preco,product_id,item_id,
-        affiliate_url,opportunity_score,status FROM main.fila_publicacao WHERE id=?""", (id_fila,)).fetchone()
-    if promocao_esperada is not None and atual != tuple(promocao_esperada):
-        conexao.rollback()
-        return False
-    from seguranca_publicacao import validar_prova_afiliado_fila
-    if not validar_prova_afiliado_fila(id_fila, mensagem=texto, conexao=conexao)[0]:
-        conexao.rollback()
-        return False
-    cursor.execute("""
-        UPDATE fila_publicacao
-
-        SET
-            mensagem_final = ?,
-            copy_gerada_em = CURRENT_TIMESTAMP,
-            titulo_ia = ?,
-            titulo_ia_provedor = ?,
-            titulo_final = ?,
-            titulo_origem = ?,
-            titulo_gerado_em = CURRENT_TIMESTAMP,
-            status = 'mensagem_pronta'
-
-        WHERE id = ?
-    """, (
-        texto,
-        titulo_ia,
-        titulo_ia_provedor,
-        titulo_final,
-        titulo_origem,
-        id_fila
-    ))
-
-    conexao.commit()
-
-    alterados = cursor.rowcount
-
-    return alterados > 0
+    from mensagens_publicacao import persistir_mensagem
+    return persistir_mensagem(conexao, CAMINHO_BANCO, id_fila, texto, titulo_ia,
+        titulo_ia_provedor, titulo_final, titulo_origem,
+        contexto_esperado=contexto_esperado, promocao_esperada=promocao_esperada)
 
 
 # ============================================================

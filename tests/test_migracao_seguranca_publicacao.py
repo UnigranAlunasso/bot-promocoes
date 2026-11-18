@@ -272,7 +272,8 @@ class SegurancaPublicacaoTest(unittest.TestCase):
         self.s.aplicar_migracao_publicacao(caminho)
         with patch.dict(os.environ, {**antigas.AMBIENTE_TESTE,
                          "BOT_PROMOCOES_CAMINHO_BANCO": str(caminho),
-                         "TELEGRAM_BOT_TOKEN": "token-exclusivamente-sintetico"}), \
+                         "TELEGRAM_CHAT_ID_AUTORIZADO": "-1004428293625",
+                         "TELEGRAM_BOT_TOKEN": "8986443550:TOKEN_EXCLUSIVAMENTE_FICTICIO"}), \
              patch.dict("sys.modules", {"httpx": antigas._httpx_falso()}), \
              patch.object(self.s, "_terminal_interativo", return_value=True), \
              patch("builtins.input", return_value="PUBLICAR"), \
@@ -318,7 +319,8 @@ class SegurancaPublicacaoTest(unittest.TestCase):
                     with contextlib.closing(sqlite3.connect(caminho)) as con:
                         self.instalar_destrutivo(con)
                         con.commit()
-                    return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}})
+                    return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42,
+                        "chat": {"id": -1004428293625, "type": "channel"}, "text": mensagem}})
                 with patch.object(telegram.httpx, "post", side_effect=aceitou) as post:
                     self.assertFalse(telegram.publicar(telegram.buscar_promocao(1)))
                     post.assert_called_once()
@@ -332,12 +334,13 @@ class SegurancaPublicacaoTest(unittest.TestCase):
                         con.commit()
                     self.assertFalse(telegram.publicar(telegram.buscar_promocao(1)))
                     post.assert_called_once()
-                    self.assertEqual(self.s.estado_controle_publicacao(1, "telegram", "chat-teste"), "enviando")
+                    self.assertEqual(self.s.estado_controle_publicacao(1, "telegram", "-1004428293625"), "enviando")
 
     def test_fluxo_publicador_existente_confirma_e_deduplica_com_transporte_falso(self):
         for modo in ("DELETE", "WAL"):
             with self.subTest(modo=modo), self.telegram_sintetico(modo) as (telegram, caminho, mensagem):
-                resposta = types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}})
+                resposta = types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42,
+                    "chat": {"id": -1004428293625, "type": "channel"}, "text": mensagem}})
                 with patch.object(telegram.httpx, "post", return_value=resposta) as post:
                     self.assertTrue(telegram.publicar(telegram.buscar_promocao(1)))
                     self.assertFalse(telegram.publicar(telegram.buscar_promocao(1)))

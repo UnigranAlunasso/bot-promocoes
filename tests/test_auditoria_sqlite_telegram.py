@@ -31,8 +31,13 @@ class TransporteTelegramAuditoriaTest(unittest.TestCase):
             resultado = self.m.enviar_para_telegram("Mensagem exclusivamente fictícia")
         return resultado, post
 
+    def resposta_ficticia(self):
+        return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 7,
+            "chat": {"id": int(ciclo.DESTINO), "type": "channel", "username": "achadinhosclubr"},
+            "text": "Mensagem exclusivamente fictícia"}})
+
     def test_transporte_sem_proxy_ou_redirect_e_uma_tentativa(self):
-        resposta = types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 7}})
+        resposta = self.resposta_ficticia()
         resultado, post = self.chamar(resposta)
         self.assertEqual(resultado["message_id"], 7)
         post.assert_called_once()
@@ -70,7 +75,7 @@ class TransporteTelegramAuditoriaTest(unittest.TestCase):
         nivel = logging.root.manager.disable
         def responder(*a, **kw):
             logger.error("token-exclusivamente-ficticio")
-            return types.SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 7}})
+            return self.resposta_ficticia()
         self.chamar(erro=responder)
         self.assertEqual(saida.getvalue(), "")
         self.assertEqual(logging.root.manager.disable, nivel)

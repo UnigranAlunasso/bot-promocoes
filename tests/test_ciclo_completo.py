@@ -25,7 +25,7 @@ from suporte_publicacao_isolada import instalar_barreira, preparar_oauth_isolado
 PRODUTO = "Fone de ouvido Bluetooth Sintetico"
 PRODUCT_ID = "MLB900000001"
 ITEM_ID = "MLB900000002"
-DESTINO = "chat-exclusivamente-sintetico"
+DESTINO = "-1004428293625"  # Identidade pública; SQLite e HTTP continuam sintéticos.
 CHAMADA = "🎧 FONE DE OUVIDO NO RADAR!"
 
 
@@ -50,7 +50,7 @@ class CicloCompletoTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "MODO_SIMULACAO": "false", "PUBLICACAO_ATIVA": "true",
             "ML_TELEGRAM_AUTORIZADO": "true", "TELEGRAM_CHAT_ID_AUTORIZADO": DESTINO,
-            "TELEGRAM_BOT_TOKEN": "token-telegram-sintetico",
+            "TELEGRAM_BOT_TOKEN": "8986443550:TOKEN_EXCLUSIVAMENTE_FICTICIO",
             "MERCADO_LIVRE_ACCESS_TOKEN": "token-ml-sintetico",
             "MERCADO_LIVRE_AFILIADO_TAG": "etiqueta-exclusivamente-sintetica",
             "GEMINI_API_KEY": "chave-gemini-sintetica", "GROQ_API_KEY": "chave-groq-sintetica",
@@ -160,7 +160,7 @@ class CicloCompletoTest(unittest.TestCase):
         if url == "https://api.groq.com/openai/v1/chat/completions":
             if self.falha_ia: raise RuntimeError("Falha sintética Groq")
             return Resposta({"choices": [{"message": {"content": "CHAMADA: " + CHAMADA}}]})
-        self.assertEqual(url, "https://api.telegram.org/bottoken-telegram-sintetico/sendMessage")
+        self.assertEqual(url, "https://api.telegram.org/bot8986443550:TOKEN_EXCLUSIVAMENTE_FICTICIO/sendMessage")
         self.assertEqual(kw["data"]["chat_id"], DESTINO)
         controle = self.linha("SELECT estado,token_hash,confirmacao_hash FROM controle_publicacao WHERE fila_id=?", (self.fila_id,))
         self.assertEqual(controle[0], "enviando")
@@ -171,7 +171,9 @@ class CicloCompletoTest(unittest.TestCase):
         if self.modo_transporte == "timeout": raise self.http.TimeoutException("Aceitação desconhecida pelo chamador")
         if self.modo_transporte == "interromper": raise SystemExit("interrupção sintética")
         if self.modo_transporte == "recibo_invalido": return Resposta({"ok": True, "result": {}})
-        return Resposta({"ok": True, "result": {"message_id": 4242}})
+        return Resposta({"ok": True, "result": {"message_id": 4242,
+            "chat": {"id": int(DESTINO), "type": "channel", "username": "achadinhosclubr"},
+            "sender_chat": {"id": int(DESTINO), "type": "channel"}, "text": kw["data"]["text"]}})
 
     def gerador_edge(self, origem):
         self.assertIn(PRODUCT_ID, origem)

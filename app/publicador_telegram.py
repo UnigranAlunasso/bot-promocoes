@@ -4,6 +4,7 @@ import logging
 
 import httpx
 from dotenv import load_dotenv
+from identidade_telegram import BOT_ID, validar_destino_oficial, validar_recibo_oficial, ReciboTelegramInvalido
 
 from seguranca_publicacao import (
     BloqueioPublicacaoOcupado,
@@ -127,6 +128,11 @@ def enviar_para_telegram(
     token_reserva=None,
     bloqueio=None,
 ):
+    # Nenhum transporte comercial pode herdar outro destino por configuração.
+    try:
+        validar_destino_oficial(TELEGRAM_CHAT_ID)
+    except ValueError:
+        raise RuntimeError("identidade_oficial_telegram_divergente") from None
     autorizado, motivo = validar_autorizacao_envio(
         fila_id,
         CANAL,
@@ -148,6 +154,9 @@ def enviar_para_telegram(
         raise RuntimeError(
             "TELEGRAM_CHAT_ID_AUTORIZADO não configurado."
         )
+
+    if not isinstance(TELEGRAM_BOT_TOKEN, str) or TELEGRAM_BOT_TOKEN.partition(":")[0] != str(BOT_ID):
+        raise RuntimeError("identidade_bot_oficial_divergente")
 
     url = (
         "https://api.telegram.org/"
@@ -180,9 +189,11 @@ def enviar_para_telegram(
         raise RuntimeError("telegram_recibo_nao_confirmado")
 
     resultado = dados.get("result")
-    if (not isinstance(resultado, dict) or type(resultado.get("message_id")) is not int
-            or resultado["message_id"] <= 0):
-        raise RuntimeError("Telegram não retornou um recibo de envio verificável.")
+    try:
+        validar_recibo_oficial(resultado, mensagem=mensagem)
+    except ReciboTelegramInvalido as erro:
+        # O chamador mantém a reserva consumida/INCERTA, mesmo com HTTP 200.
+        raise RuntimeError(erro.codigo) from None
     return resultado
 
 
@@ -190,7 +201,19 @@ def enviar_para_telegram(
 # TENTAR PUBLICAR
 # ============================================================
 
-def publicar(promocao):
+def publicar(promocao, *, verificar_contexto=None):
+    # Veto adicional para a revisão persistente. Não substitui nenhuma trava
+    # nem a confirmação PUBLICAR da reserva operacional.
+    def contexto_vigente():
+        if verificar_contexto is None:
+            return True
+        try:
+            return verificar_contexto() is True
+        except Exception:
+            return False
+
+    if not contexto_vigente():
+        return False
     (
         id_fila,
         categoria,
@@ -316,7 +339,7 @@ def publicar(promocao):
         except Exception:
             oferta_atual = False
             revalidacao = {"motivo": "Revalidação comercial inconclusiva."}
-        if not oferta_atual:
+        if not oferta_atual or not contexto_vigente():
             motivo = str(revalidacao.get("motivo") or revalidacao.get("motivos_invalidacao") or "Oferta atual não comprovada.") if isinstance(revalidacao, dict) else "Revalidação comercial inválida."
             cancelar_reserva_publicacao(id_fila, CANAL, TELEGRAM_CHAT_ID, token_reserva,
                                        motivo=motivo, mensagem=mensagem_final)
@@ -345,6 +368,8 @@ def publicar(promocao):
             return False
 
         try:
+            if not contexto_vigente():
+                raise RuntimeError("contexto_revisao_alterado_apos_inicio")
             resultado = enviar_para_telegram(
                 mensagem_final,
                 fila_id=id_fila,

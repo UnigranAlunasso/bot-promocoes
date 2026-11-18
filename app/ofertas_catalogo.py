@@ -4,6 +4,8 @@ import hashlib
 import json
 import math
 import re
+from copy import deepcopy
+import unicodedata
 
 
 def preco_catalogo_valido(valor):
@@ -11,6 +13,74 @@ def preco_catalogo_valido(valor):
         return type(valor) in (int, float) and math.isfinite(valor) and valor > 0
     except OverflowError:
         return False
+
+
+def priorizar_candidatos(termo, ofertas, *, evidencias_por_item=None, lojas_oficiais_por_item=None, agora=None):
+    """Ordenação consultiva, não triagem/autorização. Nenhuma aquisição de dados.
+
+    Provas opcionais vêm do chamador confiável (caches do cliente protegido),
+    nunca de flags dentro da oferta/JSON importado. Preço baixo de outro
+    vendedor não é desconto: referência exige histórico comparável existente.
+    """
+    if not isinstance(termo, str) or not 1 <= len(termo.strip()) <= 80 or not isinstance(ofertas, list) or len(ofertas) > 1000:
+        raise ValueError("priorizacao_entrada_invalida")
+    ignoradas = {"de", "da", "do", "das", "dos", "para", "com", "e"}
+    def palavras(texto):
+        texto = ''.join(c for c in unicodedata.normalize("NFKD", texto.casefold()) if not unicodedata.combining(c))
+        return set(re.findall(r"[^\W_]+", texto)) - ignoradas
+    procuradas = palavras(termo)
+    momento = _instante(agora if agora is not None else datetime.now(timezone.utc))
+    provas_por_item = evidencias_por_item if isinstance(evidencias_por_item, dict) else {}
+    lojas = lojas_oficiais_por_item if isinstance(lojas_oficiais_por_item, dict) else {}
+    ranking = []
+    for oferta in ofertas:
+        if not isinstance(oferta, dict) or not isinstance(oferta.get("nome"), str):
+            continue
+        o = deepcopy(oferta)
+        encontradas = palavras(o["nome"])
+        # Tokens exatos: 5060 não é substring aceitável de 5060Ti/50600.
+        pesos = {p: 2 if any(c.isdigit() for c in p) else 1 for p in procuradas}
+        relevancia = sum(peso for p, peso in pesos.items() if p in encontradas) / sum(pesos.values()) if pesos else 0
+        qualificadores = {"ti", "super", "pro", "max", "mini", "ultra", "plus"}
+        relevancia = max(0, relevancia - 0.05 * len((encontradas - procuradas) & qualificadores))
+        provas = provas_por_item.get(o.get("item_id"), {})
+        provas = provas if isinstance(provas, dict) else {}
+        def prova_atual(nome, fonte):
+            p = provas.get(nome)
+            if not isinstance(p, dict): return None
+            t = _instante(p.get("consultado_em"))
+            if (p.get("verificado") is True and p.get("fonte") == fonte and isinstance(p.get("dados"), dict)
+                    and momento is not None and t is not None and timedelta(0) <= momento-t <= timedelta(minutes=15)):
+                return p["dados"]
+            return None
+        vendedor = prova_atual("vendedor", "users")
+        atende, nivel = None, None
+        if (vendedor is not None and type(vendedor.get("id")) is int
+                and type(o.get("vendedor")) is int and vendedor["id"] == o["vendedor"]):
+            reputacao = vendedor.get("seller_reputation")
+            if isinstance(reputacao, dict) and reputacao.get("level_id") in ("1_red", "2_orange", "3_yellow", "4_light_green", "5_green"):
+                nivel = reputacao["level_id"]
+                # A regra pertence à triagem existente; a ordenação não cria
+                # uma segunda política de reputação nem dispensa outras provas.
+                triagem = avaliar_oferta_coletada(o, evidencias={"vendedor": provas["vendedor"]}, agora=momento)
+                impedimentos = {"vendedor_nao_verificado", "vendedor_divergente", "vendedor_risco", "reputacao_fora_da_politica"}
+                atende = not any(m["codigo"] in impedimentos for m in triagem["motivos"])
+        h = prova_atual("historico", "offers")
+        comparacao = _comparar_historico_precos(o, h.get("observacoes"), permitir_legado=True) if h else {}
+        competitivo, referencia = None, None
+        if comparacao.get("verificado"):
+            referencia = comparacao["referencia"]
+            competitivo = comparacao["desconto"] is not None
+        loja = lojas.get(o.get("item_id"))
+        loja = True if type(loja) is int and loja > 0 else None
+        o["priorizacao"] = dict(relevancia=round(relevancia, 6), preco_competitivo=competitivo,
+            referencia_historica=referencia, reputacao_informada=nivel, vendedor_atende_politica=atende,
+            loja_oficial_informada=loja, publicacao_autorizada=False)
+        ranking.append(o)
+    # Estável nos empates. Preços brutos/original_price não entram no ranking.
+    return sorted(ranking, key=lambda o: (o["priorizacao"]["relevancia"],
+        o["priorizacao"]["preco_competitivo"] is True, o["priorizacao"]["vendedor_atende_politica"] is True,
+        o["priorizacao"]["loja_oficial_informada"] is True), reverse=True)
 
 
 def filtrar_ofertas_catalogo(ofertas):

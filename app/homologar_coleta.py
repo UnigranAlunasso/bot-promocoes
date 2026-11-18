@@ -130,8 +130,12 @@ def main(argv=None):
     evidencias.add_argument("--evidencias-publicas", action="store_true",
                            help="Consulta somente vendedores do lote; não consulta /items nem comprova estoque/variação.")
     parser.add_argument("--worker-isolado", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--diretorio-revisao", help="Importa o resultado no banco dedicado, somente após encerrar o worker")
     args = parser.parse_args(argv)
     if args.worker_isolado:
+        if args.diretorio_revisao:
+            print(json.dumps(_falha("worker_persistencia_bloqueada", etapa="recepcao_worker")))
+            return 2
         nonce = os.environ.pop("BOT_HOMOLOG_NONCE", "")
         if not nonce or sys.stdin.isatty():
             print(json.dumps(_falha("worker_sem_supervisor", etapa="recepcao_worker")))
@@ -187,6 +191,15 @@ def main(argv=None):
                     resultado = _supervisionar(args, token)
                 except KeyboardInterrupt:
                     resultado = _falha("interrompida_pelo_operador", etapa="supervisao_worker")
+    if not args.worker_isolado and args.diretorio_revisao and resultado.get("ofertas"):
+        # O perfil/worker já encerrou. Só projeção pública da coleta, nunca
+        # pacote de autenticação, prova comercial ou dados operacionais.
+        try:
+            from revisao_manual import FilaRevisaoPersistente
+            ids = FilaRevisaoPersistente(args.diretorio_revisao).adicionar_coleta(resultado)
+            resultado.update(persistencia_revisao=True, candidatos_revisao=len(set(ids)))
+        except Exception:
+            resultado.update(persistencia_revisao=False, diagnostico_revisao="importacao_revisao_nao_confirmada")
     print(json.dumps(resultado, ensure_ascii=False, allow_nan=False))
     return 0 if resultado["sucesso"] else 2
 
