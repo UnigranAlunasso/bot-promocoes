@@ -92,7 +92,8 @@ class PerfilColeta:
         "internal_server_error", "service_unavailable"})
 
     def __init__(self, termo, token, *, max_produtos=1, max_ofertas=3,
-                 transporte=None, relogio=time.monotonic, verificar_evidencias=False, evidencias_publicas=False):
+                 transporte=None, relogio=time.monotonic, verificar_evidencias=False, evidencias_publicas=False,
+                 modalidade="ranking", categoria_id=None, usar_tendencias=True, produtos_recentes=()):
         if (not isinstance(termo, str) or not 2 <= len(termo.strip()) <= 80
                 or any(ord(c) < 32 for c in termo)):
             raise ConfiguracaoColetaInvalida("perfil_configuracao_invalida", "configuracao_perfil")
@@ -106,12 +107,26 @@ class PerfilColeta:
                 or verificar_evidencias and evidencias_publicas):
             raise ConfiguracaoColetaInvalida("perfil_configuracao_invalida", "configuracao_perfil")
         self.termo, self._token = termo.strip(), token
+        if (modalidade not in {"ranking", "especifica", "automatico"} or type(usar_tendencias) is not bool
+                or modalidade == "automatico" and (not isinstance(categoria_id, str) or not re.fullmatch(r"MLB[0-9]+", categoria_id))
+                or modalidade != "automatico" and categoria_id is not None):
+            raise ConfiguracaoColetaInvalida("perfil_configuracao_invalida", "configuracao_perfil")
+        self.modalidade, self.categoria_id, self.usar_tendencias = modalidade, categoria_id, usar_tendencias
+        if (not isinstance(produtos_recentes,(list,tuple)) or len(produtos_recentes)>20
+                or any(not isinstance(v,str) or not re.fullmatch(r"MLB[0-9]+",v) for v in produtos_recentes)
+                or produtos_recentes and modalidade != "automatico"):
+            raise ConfiguracaoColetaInvalida("perfil_configuracao_invalida", "configuracao_perfil")
+        self.produtos_ignorados = set(produtos_recentes)
         self.max_produtos, self.max_ofertas = max_produtos, max_ofertas
         self.transporte, self.relogio = transporte, relogio
         self.inicio = relogio()
         self.deadline = self.inicio + self.MAX_SEGUNDOS
         self.requisicoes = self.produtos = self.examinadas = self.rejeitadas = 0
         self.categorias = set()
+        self._produtos_consultados = set()
+        self.busca = dict(fonte="ranking_categoria", conclusao="nao_iniciada",
+            descartados_metadados=0, duplicados=0, detalhes_incompativeis=0)
+        if modalidade == "especifica": self.busca["fonte"] = "products_search"
         self.ofertas = []
         self.motivo = None
         self._interrompida = False
@@ -288,12 +303,18 @@ class PerfilColeta:
                 or partes.username or partes.password): self.vetar("host_http_bloqueado")
         rota_coleta = re.fullmatch(r"/(sites/MLB/domain_discovery/search|categories/MLB[0-9]+|highlights/MLB/category/MLB[0-9]+|products/MLB[0-9]+(?:/items)?)", partes.path)
         rota_evidencia = self.evidencias_habilitadas and partes.path in self._rotas_evidencias
-        if not (rota_coleta or rota_evidencia):
+        rota_busca = self.modalidade == "especifica" and partes.path == "/products/search"
+        rota_tendencia = (self.modalidade == "automatico" and self.usar_tendencias
+            and partes.path == f"/trends/MLB/{self.categoria_id}")
+        if not (rota_coleta or rota_evidencia or rota_busca or rota_tendencia):
             self.vetar("endpoint_http_bloqueado")
         pares = parse_qsl(partes.query, keep_blank_values=True)
         parametros = dict(pares)
         if len(pares) != len(parametros): self.vetar("parametros_http_bloqueados")
-        if partes.path.endswith("domain_discovery/search"):
+        if rota_busca:
+            if parametros != {"site_id": "MLB", "status": "active", "q": self.termo, "limit": "10"}:
+                self.vetar("parametros_http_bloqueados")
+        elif partes.path.endswith("domain_discovery/search"):
             if parametros != {"q": self.termo, "limit": "1"}: self.vetar("parametros_http_bloqueados")
         elif partes.query:
             self.vetar("parametros_http_bloqueados")
@@ -331,6 +352,8 @@ class PerfilColeta:
         self.endpoint = pedido.url.path
         self.etapa = ("consulta_anuncio" if self.endpoint.startswith("/items/") else
                       "consulta_vendedor" if self.endpoint.startswith("/users/") else
+                      "busca_especifica" if self.endpoint == "/products/search" else
+                      "consulta_tendencias" if self.endpoint.startswith("/trends/") else
                       "descoberta_categoria" if self.endpoint.endswith("domain_discovery/search") else
                       "consulta_categoria" if self.endpoint.startswith("/categories/") else
                       "consulta_mais_vendidos" if self.endpoint.startswith("/highlights/") else
@@ -457,7 +480,15 @@ class PerfilColeta:
         try:
             dados = resposta.json()
         except (ValueError, RecursionError): self.falhar("json_invalido")
-        if formato == "categorias":
+        if formato == "busca_produtos":
+            valido = (isinstance(dados, dict) and isinstance(dados.get("results"), list)
+                and all(isinstance(d, dict) and isinstance(d.get("id"), str)
+                    and re.fullmatch(r"MLB[0-9]+", d["id"]) and isinstance(d.get("name"), str)
+                    and 0 < len(d["name"]) <= 500 and d.get("status") == "active" for d in dados["results"]))
+        elif formato == "tendencias":
+            valido = (isinstance(dados, list) and all(isinstance(d, dict) and isinstance(d.get("keyword"), str)
+                and 1 <= len(d["keyword"]) <= 80 and all(ord(c) >= 32 for c in d["keyword"]) for d in dados))
+        elif formato == "categorias":
             valido = isinstance(dados, list) and all(isinstance(d, dict) and re.fullmatch(r"MLB[0-9]+", str(d.get("category_id", ""))) for d in dados)
         elif formato == "categoria":
             valido = isinstance(dados, dict) and isinstance(dados.get("path_from_root"), list) and all(isinstance(d, dict) and isinstance(d.get("id"), str) for d in dados["path_from_root"])
@@ -611,7 +642,8 @@ class PerfilColeta:
         ofertas = [o for _, o in sorted(zip(ordem, priorizadas))]
         resultado = dict(perfil="homologacao_coleta", sucesso=self.motivo is None,
             estado="interrompida" if self.motivo else "concluida" if self.ofertas else "vazia",
-            motivo=self.motivo, termo=self.termo, ofertas=ofertas, ordem_revisao=ordem,
+            motivo=self.motivo, termo=self.termo, ofertas=ofertas, ordem_revisao=ordem, busca=dict(self.busca),
+            modalidade=self.modalidade,
             etapa=self.etapa, http_status=self.http_status, endpoint=self.endpoint,
             erro_provedor=self.erro_provedor,
             requisicoes=self.requisicoes, categorias_examinadas=len(self.categorias),

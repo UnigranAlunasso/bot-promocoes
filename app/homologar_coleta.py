@@ -20,14 +20,16 @@ import warnings
 
 
 def executar_homologacao(termo, token, *, max_produtos=1, max_ofertas=3,
-                         transporte=None, relogio=None, verificar_evidencias=False, evidencias_publicas=False):
+                         transporte=None, relogio=None, verificar_evidencias=False, evidencias_publicas=False,
+                         modalidade="ranking", categoria_id=None, usar_tendencias=True, produtos_recentes=()):
     """Núcleo isolado, com injeção de transporte/relógio para testes offline.
 
     Para rede real, usar exclusivamente a CLI supervisionada abaixo.
     """
     from perfil_coleta import PerfilColeta, InterromperColeta, ViolacaoColeta
     opcoes = dict(max_produtos=max_produtos, max_ofertas=max_ofertas, transporte=transporte,
-                  verificar_evidencias=verificar_evidencias, evidencias_publicas=evidencias_publicas)
+                  verificar_evidencias=verificar_evidencias, evidencias_publicas=evidencias_publicas,
+                  modalidade=modalidade, categoria_id=categoria_id, usar_tendencias=usar_tendencias, produtos_recentes=produtos_recentes)
     if relogio is not None: opcoes["relogio"] = relogio
     perfil = PerfilColeta(termo, token, **opcoes)
     try:
@@ -35,7 +37,11 @@ def executar_homologacao(termo, token, *, max_produtos=1, max_ofertas=3,
             perfil.etapa = "importacao_radar"
             radar = importlib.import_module("radar_mercadolivrre")
             perfil.etapa = "execucao_radar"
-            radar.executar_radar(homologacao=perfil)
+            if modalidade == "ranking":
+                radar.executar_radar(homologacao=perfil)
+            else:
+                from modalidades_radar import coletar_modalidade
+                coletar_modalidade(perfil)
             if verificar_evidencias or evidencias_publicas:
                 perfil.coletar_evidencias()
             perfil.restante()
@@ -83,6 +89,12 @@ def _supervisionar(args, token, *, criar_processo=None):
                    "--max-produtos", str(args.max_produtos), "--max-ofertas", str(args.max_ofertas)]
         if getattr(args, "verificar_evidencias", False): comando.append("--verificar-evidencias")
         if getattr(args, "evidencias_publicas", False): comando.append("--evidencias-publicas")
+        if getattr(args, "modalidade", "ranking") != "ranking":
+            comando.extend(["--modalidade", args.modalidade])
+        if getattr(args, "categoria", None): comando.extend(["--categoria", args.categoria])
+        if getattr(args, "sem_tendencias", False): comando.append("--sem-tendencias")
+        for produto in getattr(args,"ignorar_produto", ()):
+            comando.extend(["--ignorar-produto",produto])
         opcoes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                       text=True, encoding="utf-8", env=ambiente, shell=False)
         if os.name == "nt": opcoes["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -122,6 +134,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Coleta limitada Mercado Livre, sem persistência ou publicação.")
     parser.add_argument("--homologacao", action="store_true", required=True)
     parser.add_argument("--termo", required=True)
+    parser.add_argument("--modalidade", choices=("ranking", "especifica", "automatico"), default="ranking")
+    parser.add_argument("--categoria", help="ID público oficial, obrigatório no radar automático")
+    parser.add_argument("--sem-tendencias", action="store_true", help="Somente ranking; escolher antes de qualquer GET")
+    parser.add_argument("--ignorar-produto", action="append", default=[], help="ID público recente; máximo 20 no modo automático")
     parser.add_argument("--max-produtos", type=int, choices=range(1, 4), default=1)
     parser.add_argument("--max-ofertas", type=int, choices=range(1, 4), default=3)
     evidencias = parser.add_mutually_exclusive_group()
@@ -155,7 +171,8 @@ def main(argv=None):
                 etapa_worker = "execucao_worker"
                 resultado = executar_homologacao(args.termo, pacote["token"],
                     max_produtos=args.max_produtos, max_ofertas=args.max_ofertas,
-                    verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas)
+                    verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas,
+                    modalidade=args.modalidade, categoria_id=args.categoria, usar_tendencias=not args.sem_tendencias, produtos_recentes=args.ignorar_produto)
         except ConfiguracaoColetaInvalida as erro:
             resultado = _falha(erro.codigo, etapa=erro.etapa)
         except Exception:
@@ -179,7 +196,8 @@ def main(argv=None):
             try:
                 # Mesma validação anterior, antes de iniciar o worker.
                 PerfilColeta(args.termo, token, max_produtos=args.max_produtos, max_ofertas=args.max_ofertas,
-                             verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas)
+                             verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas,
+                             modalidade=args.modalidade, categoria_id=args.categoria, usar_tendencias=not args.sem_tendencias, produtos_recentes=args.ignorar_produto)
             except ConfiguracaoColetaInvalida as erro:
                 resultado = _falha(erro.codigo, etapa=erro.etapa)
             except KeyboardInterrupt:

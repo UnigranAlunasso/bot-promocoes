@@ -14,7 +14,7 @@ from fila_publicacao import (
     buscar_campeao_dia_anterior,
     data_operacional_atual
 )
-from ofertas_catalogo import filtrar_ofertas_catalogo
+from ofertas_catalogo import filtrar_ofertas_catalogo, priorizar_candidatos
 from perfil_coleta import obter_perfil
 
 
@@ -978,12 +978,9 @@ def produto_combina_com_termo(
     )
 
     if termo_normalizado == "ps5":
+        tokens = set(re.findall(r"[^\W_]+", nome_normalizado))
         return (
-            "ps5" in nome_normalizado
-            or "playstation 5"
-            in nome_normalizado
-            or "playstation5"
-            in nome_normalizado
+            "ps5" in tokens or {"playstation", "5"} <= tokens or "playstation5" in tokens
         )
 
     palavras_ignoradas = {
@@ -1000,19 +997,19 @@ def produto_combina_com_termo(
     palavras = [
         palavra
         for palavra
-        in termo_normalizado.split()
+        in re.findall(r"[^\W_]+", termo_normalizado)
         if palavra
         not in palavras_ignoradas
-        and len(
+        and (palavra.isdigit() or len(
             palavra
-        ) >= 2
+        ) >= 2)
     ]
 
     if not palavras:
         return False
 
     palavras_nome = set(
-        nome_normalizado.split()
+        re.findall(r"[^\W_]+", nome_normalizado)
     )
 
     # --------------------------------------------------------
@@ -1121,14 +1118,20 @@ def produto_combina_com_termo(
             )
 
     for palavra in obrigatorias:
-        if palavra not in nome_normalizado:
+        if palavra not in palavras_nome:
             return False
+
+    # Marca/modelo não podem desaparecer por uma correspondência parcial de
+    # 60%. Sem inferir marcas ou aliases desconhecidos, exigir os tokens da
+    # consulta específica inteira quando ela contém um modelo numérico.
+    if any(any(c.isdigit() for c in p) for p in palavras):
+        return set(palavras) <= palavras_nome
 
     quantidade_encontrada = sum(
         1
         for palavra in palavras
         if palavra
-        in nome_normalizado
+        in palavras_nome
     )
 
     proporcao = (
@@ -1151,7 +1154,33 @@ def encontrar_produto(
     headers,
     deadline=None
 ):
+    perfil = obter_perfil()
+    automatico = perfil is not None and perfil.modalidade == "automatico"
+    conhecidos, desconhecidos = [], []
+    vistos = set(perfil._produtos_consultados) if perfil is not None else set()
+    if perfil is not None: vistos.update(perfil.produtos_ignorados)
     for resultado in mais_vendidos:
+        verificar_prazo_termo(deadline)
+        if (not isinstance(resultado, dict) or resultado.get("type") != "PRODUCT"
+                or not isinstance(resultado.get("id"), str)
+                or not re.fullmatch(r"MLB[0-9]+", resultado["id"])):
+            continue
+        if resultado["id"] in vistos:
+            if perfil is not None: perfil.busca["duplicados"] += 1
+            continue
+        vistos.add(resultado["id"])
+        nome = resultado.get("name")
+        if isinstance(nome, str) and nome.strip():
+            if not automatico and not produto_combina_com_termo(termo_validacao, nome):
+                if perfil is not None: perfil.busca["descartados_metadados"] += 1
+                continue
+            conhecidos.append(dict(nome=nome, candidato=resultado))
+        else:
+            desconhecidos.append(resultado)
+    ordenados = [r["candidato"] for r in priorizar_candidatos(termo_validacao, conhecidos)] + desconhecidos
+    if perfil is not None:
+        perfil.busca["conclusao"] = "sem_correspondencia_na_listagem" if not ordenados else "em_busca"
+    for resultado in ordenados:
 
         perfil = obter_perfil()
         if not isinstance(resultado, dict):
@@ -1175,8 +1204,10 @@ def encontrar_produto(
 
         if perfil is not None:
             if perfil.produtos >= perfil.max_produtos:
+                perfil.busca["conclusao"] = "orcamento_esgotado"
                 perfil.falhar("limite_produtos_atingido")
             perfil.produtos += 1
+            perfil._produtos_consultados.add(product_id)
 
         produto = buscar_detalhes_produto(
             product_id,
@@ -1194,14 +1225,20 @@ def encontrar_produto(
             or ""
         )
 
-        if produto_combina_com_termo(
+        if automatico or produto_combina_com_termo(
             termo_validacao,
             nome
         ):
             if perfil is not None:
                 perfil.produto_selecionado = produto
+                perfil.busca["conclusao"] = "produto_compativel"
             return produto
 
+        if perfil is not None:
+            perfil.busca["detalhes_incompativeis"] += 1
+
+    if perfil is not None and ordenados:
+        perfil.busca["conclusao"] = "sem_correspondencia_na_amostra"
     return None
 
 
@@ -1278,6 +1315,8 @@ def encontrar_produto_por_categorias(
             )
 
             if not mais_vendidos:
+                if perfil is not None:
+                    perfil.busca["conclusao"] = "sem_correspondencia_na_listagem"
                 continue
 
             produto = encontrar_produto(

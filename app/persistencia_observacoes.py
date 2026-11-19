@@ -1,7 +1,8 @@
-"""Adaptador experimental de snapshots, restrito a diretórios temporários.
+"""Modelo compartilhado e adaptador experimental de snapshots temporários.
 
 Não lê configuração e não é chamado pelo radar/perfil de homologação. Reutiliza
 o modelo e a comparação de ofertas_catalogo; não implementa regras comerciais.
+O armazenamento permanente radar_autonomo reutiliza o modelo com abertura própria.
 """
 from contextlib import contextmanager
 from copy import deepcopy
@@ -35,11 +36,7 @@ def _identidade(oferta):
 
 
 class _HistoricoIsolado:
-    def __init__(self, conexao):
-        self._conexao = conexao
-        # Uma tabela para o mesmo modelo; o grau separa capturas de provas.
-        # Não há UPDATE/REPLACE ou migração de objetos existentes neste módulo.
-        conexao.execute("""
+    SQL = """
             CREATE TABLE IF NOT EXISTS observacoes_preco (
                 observacao_id TEXT NOT NULL PRIMARY KEY,
                 item_id TEXT NOT NULL,
@@ -59,7 +56,11 @@ class _HistoricoIsolado:
                    OR (grau_verificacao = 'COMERCIAL_VERIFICADO' AND fonte = 'items'
                        AND verificado = 1 AND variacao_verificada = 1))
             )
-        """)
+        """
+
+    def __init__(self, conexao):
+        self._conexao = conexao
+        conexao.execute(self.SQL)
 
     def registrar(self, oferta, *, evidencias=None, agora=None):
         """Insere uma captura nova; replay idêntico é inócuo, conflito bloqueia."""
@@ -67,6 +68,25 @@ class _HistoricoIsolado:
         # A conexão pertence somente a este contexto, sem trabalho do chamador.
         with self._conexao:
             return self._registrar_registro(registro)
+
+    def reservar_categoria(self, categorias):
+        """Cursor experimental persistente; falha remota não causa retry em loop."""
+        import hashlib
+        import json
+        from modalidades_radar import AREAS
+        if (not isinstance(categorias, tuple) or not categorias or len(set(categorias)) != len(categorias)
+                or any(c not in AREAS for c in categorias)):
+            raise ValueError("categorias_radar_invalidas")
+        chave = hashlib.sha256(json.dumps(categorias).encode()).hexdigest()
+        with self._conexao:
+            self._conexao.execute("BEGIN IMMEDIATE")
+            self._conexao.execute("CREATE TABLE IF NOT EXISTS cursor_radar (chave TEXT PRIMARY KEY, proximo INTEGER NOT NULL)")
+            r = self._conexao.execute("SELECT proximo FROM cursor_radar WHERE chave=?", (chave,)).fetchone()
+            indice = r[0] if r else 0
+            if type(indice) is not int or not 0 <= indice < len(categorias): raise ValueError("cursor_radar_invalido")
+            self._conexao.execute("INSERT INTO cursor_radar VALUES(?,?) ON CONFLICT(chave) DO UPDATE SET proximo=excluded.proximo",
+                (chave, (indice+1) % len(categorias)))
+        return categorias[indice]
 
     def _registrar_registro(self, registro):
         valores = tuple(registro[k] for k in _CAMPOS)

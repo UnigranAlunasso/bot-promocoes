@@ -64,3 +64,5 @@ desktop.ini
 # Arquivos auxiliares/duplicados locais
 app/analisar_grupos_telegram_corrigido.py
 app/gerar_promocao_multi_ia
+/radar_autonomo/
+/lote-afiliados.json

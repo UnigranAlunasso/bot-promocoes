@@ -181,6 +181,10 @@ class FilaRevisao:
         registro["versao"] += 1
         return self.ficha(id)
 
+    def importar_links_lote(self, lote):
+        from afiliados_lote import aplicar_lote
+        return aplicar_lote(self, lote)
+
 
 class FilaRevisaoPersistente(FilaRevisao):
     """Mesmas decisões da FilaRevisao, com leitura atual e escrita transacional."""
@@ -267,6 +271,9 @@ class FilaRevisaoPersistente(FilaRevisao):
 
     def decidir(self, id, acao, **kwargs):
         return self._operar("decidir", id, acao, escrever=True, **kwargs)
+
+    def importar_links_lote(self, lote):
+        return self._operar("importar_links_lote", lote, escrever=True)
 
 
 def _importar_arquivo_publico(fila, caminho):
