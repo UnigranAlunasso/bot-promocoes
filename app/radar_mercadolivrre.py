@@ -1373,6 +1373,15 @@ def buscar_ofertas(
     ofertas = dados.get("results", [])
     perfil = obter_perfil()
     if perfil is not None:
+        if perfil.revisita is not None:
+            alvo = perfil.revisita
+            # Filtrar a identidade antes do teto de processamento. A resposta
+            # completa continua limitada pelo streaming do perfil (256 KiB).
+            # Presença no catálogo não comprova estoque, variação ou comissão.
+            ofertas = [o for o in ofertas if isinstance(o,dict) and o.get("item_id") == alvo["item_id"]
+                and type(o.get("seller_id")) is int and o["seller_id"] == alvo["vendedor"]
+                and (o.get("variation_id") is None if alvo["variacao"]["id"] is None else
+                    type(o.get("variation_id")) is int and o["variation_id"] == alvo["variacao"]["id"])]
         ofertas = ofertas[:max(0, perfil.max_ofertas - perfil.examinadas)]
     validas = filtrar_ofertas_catalogo(ofertas)
     if perfil is not None:

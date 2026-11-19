@@ -3,6 +3,7 @@ from contextlib import contextmanager, closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -10,7 +11,7 @@ import sqlite3
 import time
 
 from modalidades_radar import AREAS
-from persistencia_observacoes import _HistoricoIsolado, _CAMPOS_OFERTA
+from persistencia_observacoes import _HistoricoIsolado, _CAMPOS_OFERTA, _CAMPOS, _identidade
 from persistencia_revisao import _arquivo_regular, _sem_coleta_ativa, carregar_json_publico
 from ofertas_catalogo import _instante, preco_catalogo_valido
 
@@ -20,6 +21,14 @@ _ESTADO = """CREATE TABLE agenda (id INTEGER PRIMARY KEY CHECK(id=1), configurac
  cursor INTEGER NOT NULL, proxima REAL NOT NULL, fase TEXT NOT NULL,
  bloqueio TEXT NOT NULL, falhas INTEGER NOT NULL, pendente TEXT)"""
 _RECENTES = "CREATE TABLE recentes (product_id TEXT PRIMARY KEY, observado REAL NOT NULL)"
+_ACOMPANHAMENTOS = """CREATE TABLE acompanhamentos (chave TEXT PRIMARY KEY,
+ item_id TEXT NOT NULL, seller_id INTEGER NOT NULL, variation_id INTEGER,
+ product_id TEXT NOT NULL, area TEXT, proxima REAL NOT NULL, ultima_tentativa REAL NOT NULL,
+ observado_em TEXT NOT NULL)"""
+_RECONCILIACOES = """CREATE TABLE reconciliacoes (id INTEGER PRIMARY KEY,
+ decidido_em TEXT NOT NULL, fase_anterior TEXT NOT NULL, bloqueio_anterior TEXT NOT NULL,
+ decisao TEXT NOT NULL CHECK(decisao = 'CONCLUSAO_E_PERMISSOES_CONFERIDAS'))"""
+_INTERVALO_REVISITA = 21600
 
 
 class TokenNaoConfirmado(RuntimeError):
@@ -38,6 +47,20 @@ def _json(objeto):
     texto = json.dumps(objeto, ensure_ascii=True, allow_nan=False)
     carregar_json_publico(texto)
     return texto
+
+
+def _objetos_esperados(versao):
+    objetos = [("agenda", "table", _ESTADO),
+        ("observacoes_preco", "table", _HistoricoIsolado.SQL.strip().replace("IF NOT EXISTS ", "")),
+        ("recentes", "table", _RECENTES)]
+    if versao >= 2: objetos.append(("acompanhamentos", "table", _ACOMPANHAMENTOS))
+    if versao >= 3: objetos.append(("reconciliacoes", "table", _RECONCILIACOES))
+    return sorted(objetos)
+
+
+def _chave_acompanhamento(oferta):
+    item, produto, vendedor, variacao, moeda = _identidade(oferta)
+    return hashlib.sha256(_json(dict(item_id=item,vendedor=vendedor,variation_id=variacao)).encode()).hexdigest()
 
 
 @contextmanager
@@ -82,7 +105,9 @@ class HistoricoRadar(_HistoricoIsolado):
         with self._conexao:
             self._conexao.execute("BEGIN IMMEDIATE")
             self._validar()
-            return self._registrar_registro(registro)
+            inserida = self._registrar_registro(registro)
+            self._acompanhar(oferta, _instante(registro["observado_em"]).timestamp())
+            return inserida
 
     def _registrar_registro(self, registro):
         self._validar()
@@ -114,7 +139,12 @@ class HistoricoRadar(_HistoricoIsolado):
                 or r[3] not in {"", "acesso_negado", "oauth_nao_confirmado", "worker_nao_encerrado", "worker_inconclusivo", "interrupcao_incerta"}
                 or type(r[4]) is not int or not 0 <= r[4] <= 100):
             raise ValueError("estado_radar_invalido")
-        return dict(cursor=r[0], proxima=r[1], fase=r[2], bloqueio=r[3], falhas=r[4])
+        requer = bool(r[3]) or r[2] == "EM_COLETA"
+        ultima = self._conexao.execute("SELECT COALESCE(MAX(id),0) FROM reconciliacoes").fetchone()[0]
+        contexto = hashlib.sha256(_json(dict(cursor=r[0],proxima=r[1],fase=r[2],bloqueio=r[3],
+            falhas=r[4],ultima_reconciliacao=ultima)).encode()).hexdigest() if requer else None
+        return dict(cursor=r[0], proxima=r[1], fase=r[2], bloqueio=r[3], falhas=r[4],
+            intencao_pendente=r[2] == "EM_COLETA", requer_reconciliacao=requer, contexto_reconciliacao=contexto)
 
     def _validar(self):
         _sem_coleta_ativa()
@@ -127,26 +157,109 @@ class HistoricoRadar(_HistoricoIsolado):
         for sufixo in ("-wal", "-shm", "-journal"):
             _arquivo_regular(self.raiz / ("radar.sqlite3"+sufixo), ausente=True)
         con = self._conexao
-        if (con.execute("PRAGMA application_id").fetchone()[0], con.execute("PRAGMA user_version").fetchone()[0]) != (_APP,1):
+        if (con.execute("PRAGMA application_id").fetchone()[0], con.execute("PRAGMA user_version").fetchone()[0]) != (_APP,3):
             raise ValueError("banco_nao_e_historico_radar")
         objetos = con.execute("SELECT name,type,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY name").fetchall()
-        if objetos != [("agenda","table",_ESTADO), ("observacoes_preco","table",self.SQL.strip().replace("IF NOT EXISTS ","")), ("recentes","table",_RECENTES)]:
+        if objetos != _objetos_esperados(3):
             raise ValueError("esquema_radar_incompativel")
 
+    @contextmanager
+    def _snapshot_leitura(self):
+        # Não encerrar trabalho de um chamador que já tem transação. Sem uma
+        # transação, SELECTs separados observariam commits diferentes em WAL.
+        propria = not self._conexao.in_transaction
+        if propria: self._conexao.execute("BEGIN DEFERRED")
+        try:
+            yield
+        finally:
+            if propria: self._conexao.rollback()  # Só leitura; nunca commit.
+
     def comparar_observado(self, oferta):
+        return self.diagnosticar_observado(oferta)["comparacao"]
+
+    def ultima_observacao(self, oferta):
+        """Última captura da identidade exata; nunca modifica a revisão aprovada.
+
+        Se a associação ao catálogo mudou, a comparação posterior usa o novo
+        Product ID, sem juntar as duas séries comerciais.
+        """
+        self._validar()
+        item, produto, vendedor, variacao, moeda = _identidade(oferta)
+        linha = self._conexao.execute(
+            f"SELECT {', '.join(_CAMPOS)} FROM observacoes_preco "
+            "WHERE item_id=? AND seller_id=? AND variation_id IS ? AND currency_id=? "
+            "AND grau_verificacao='OBSERVADO' ORDER BY observado_em DESC,observacao_id DESC LIMIT 1",
+            (item, vendedor, variacao, moeda)).fetchone()
+        return dict(zip(_CAMPOS, linha)) if linha else None
+
+    def diagnosticar_observado(self, oferta):
+        """Agregados limitados na memória; contagem total e janela anterior explícitas."""
+        with self._snapshot_leitura():
+            return self._diagnosticar_no_snapshot(oferta)
+
+    def _diagnosticar_no_snapshot(self, oferta):
         self._validar()
         atual = _instante(oferta.get("observado_em"))
         if atual is None: raise ValueError("momento_observacao_invalido")
-        anteriores = self._consultar(oferta, "OBSERVADO", janela=((atual-timedelta(days=30)).isoformat(), atual.isoformat()))
-        momentos = [_instante(o["observado_em"]) for o in anteriores]
-        suficiente = (1 < len(anteriores) <= 1000 and len({m.date() for m in momentos}) >= 2
-            and max(momentos)-min(momentos) >= timedelta(hours=24))
-        menor = min(o["price"] for o in anteriores) if suficiente else None
-        return dict(historico_observado_suficiente=suficiente, menor_preco_observado=menor,
+        identidade = _identidade(oferta)
+        sql = ("SELECT COUNT(*),MIN(observado_em),MAX(observado_em),"
+            "COUNT(DISTINCT substr(observado_em,1,10)),MIN(price) FROM observacoes_preco "
+            "WHERE item_id=? AND product_id=? AND seller_id=? AND variation_id IS ? "
+            "AND currency_id=? AND grau_verificacao='OBSERVADO'")
+        total = self._conexao.execute(sql, identidade).fetchone()
+        anteriores = self._conexao.execute(sql+" AND observado_em>=? AND observado_em<?",
+            (*identidade, (atual-timedelta(days=30)).isoformat(), atual.isoformat())).fetchone()
+        def intervalo(r):
+            return (_instante(r[2])-_instante(r[1])).total_seconds()/3600 if r[0] else 0
+        amplitude = intervalo(anteriores)
+        motivo = ("sem_observacoes_persistidas" if not total[0] else
+            "excesso_observacoes_na_janela" if anteriores[0] > 1000 else
+            "menos_de_duas_observacoes_anteriores" if anteriores[0] < 2 else
+            "dias_anteriores_insuficientes" if anteriores[3] < 2 else
+            "intervalo_anterior_menor_24h" if amplitude < 24 else None)
+        suficiente = motivo is None
+        menor = anteriores[4] if suficiente else None
+        comparacao = dict(historico_observado_suficiente=suficiente, menor_preco_observado=menor,
             queda_observada=menor is not None and oferta["preco"] < menor,
             desconto_comercial_comprovado=False)
+        return dict(comparacao=comparacao, diagnostico=dict(
+            quantidade_observacoes=total[0], primeira_observacao=total[1], ultima_observacao=total[2],
+            dias_distintos=total[3], menor_preco_observado=total[4],
+            preco_atual_observado=oferta["preco"] if total[0] else None,
+            intervalo_observacoes_horas=intervalo(total),
+            quantidade_anteriores_comparaveis=anteriores[0], dias_anteriores_distintos=anteriores[3],
+            primeira_anterior=anteriores[1], ultima_anterior=anteriores[2],
+            intervalo_anteriores_horas=amplitude, menor_preco_anterior=anteriores[4],
+            motivo_insuficiencia=motivo))
 
-    def _salvar_pendente(self, resultado, agora):
+    def _acompanhar(self, oferta, agora, *, area=None):
+        if area is not None and area not in AREAS: raise ValueError("area_acompanhamento_invalida")
+        item, produto, vendedor, variacao, moeda = _identidade(oferta)
+        self._conexao.execute("INSERT INTO acompanhamentos VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(chave) DO UPDATE SET product_id=excluded.product_id,"
+            "area=COALESCE(acompanhamentos.area,excluded.area),proxima=excluded.proxima,"
+            "observado_em=excluded.observado_em WHERE excluded.observado_em>acompanhamentos.observado_em",
+            (_chave_acompanhamento(oferta), item, vendedor, variacao, produto, area,
+             agora+_INTERVALO_REVISITA, 0, _instante(oferta["observado_em"]).isoformat()))
+
+    def _selecionar_revisita(self, area, agora):
+        """Uma identidade vencida por ciclo; as demais aguardam, sem GET duplicado."""
+        linhas = self._conexao.execute("SELECT item_id,seller_id,variation_id,product_id,proxima,ultima_tentativa "
+            "FROM acompanhamentos WHERE proxima<=? AND (area=? OR area IS NULL) "
+            "ORDER BY proxima,ultima_tentativa,chave LIMIT 32", (agora, area)).fetchall()
+        candidatas = []
+        for item, vendedor, variacao, produto, proxima, tentativa in linhas:
+            oferta = dict(item_id=item, vendedor=vendedor, variacao=dict(id=variacao), product_id=produto, moeda="BRL")
+            ultima = self.ultima_observacao(oferta)
+            if ultima is None: raise ValueError("acompanhamento_sem_observacao")
+            oferta.update(preco=ultima["price"], observado_em=ultima["observado_em"], product_id=ultima["product_id"])
+            suficiente = self.comparar_observado(oferta)["historico_observado_suficiente"]
+            candidatas.append((suficiente, proxima, tentativa, oferta))
+        if not candidatas: return None
+        alvo = min(candidatas, key=lambda c:c[:3])[3]
+        return {k:alvo[k] for k in ("item_id", "product_id", "vendedor", "variacao")}
+
+    def _salvar_pendente(self, resultado, agora, *, area=None):
         from ofertas_catalogo import criar_observacao_preco
         ofertas = [{k: o[k] for k in _CAMPOS_OFERTA if k in o} for o in resultado["ofertas"]]
         # Projeção só pública; nenhuma mensagem livre de erro, header ou token.
@@ -176,18 +289,44 @@ class HistoricoRadar(_HistoricoIsolado):
         texto = _json(pacote)
         with self._conexao:
             self._conexao.execute("BEGIN IMMEDIATE")
+            if self._conexao.execute("SELECT pendente FROM agenda WHERE id=1").fetchone()[0] is not None:
+                raise ValueError("importacao_pendente_nao_pode_ser_sobrescrita")
             for oferta in ofertas:
                 self._registrar_registro(criar_observacao_preco(oferta))
                 self._conexao.execute("INSERT INTO recentes VALUES(?,?) ON CONFLICT(product_id) DO UPDATE SET observado=excluded.observado",
                     (oferta["product_id"], agora))
+                self._acompanhar(oferta, agora, area=area)
             self._conexao.execute("UPDATE agenda SET fase='PENDENTE_IMPORTACAO',pendente=?,falhas=0 WHERE id=1", (texto,))
 
     def _importar_pendente(self, fila):
+        if self.status()["intencao_pendente"]:
+            raise ValueError("intencao_nao_reconciliada")
         linha = self._conexao.execute("SELECT pendente FROM agenda WHERE id=1").fetchone()
         pacote = carregar_json_publico(linha[0])
         fila.adicionar_coleta(pacote)
         with self._conexao:
-            self._conexao.execute("UPDATE agenda SET fase='PRONTO',pendente=NULL WHERE id=1")
+            self._conexao.execute("BEGIN IMMEDIATE")
+            self._validar()
+            cursor = self._conexao.execute("UPDATE agenda SET fase='PRONTO',pendente=NULL WHERE id=1 AND pendente=?", (linha[0],))
+            if cursor.rowcount != 1: raise ValueError("importacao_pendente_alterada")
+
+    def _bloquear_execucao(self, codigo):
+        """O bloqueio explicativo é adicional à intenção EM_COLETA já confirmada.
+
+        Se este UPDATE/commit falhar, não tentar limpar a fase: a intenção
+        anterior basta para impedir outra chamada, inclusive em outro processo.
+        """
+        try:
+            with self._conexao:
+                self._conexao.execute("BEGIN IMMEDIATE")
+                self._validar()
+                cursor = self._conexao.execute("UPDATE agenda SET bloqueio=? WHERE id=1", (codigo,))
+                if cursor.rowcount != 1: raise ValueError("estado_radar_invalido")
+        except sqlite3.Error:
+            return dict(estado="BLOQUEADO", codigo=codigo,
+                persistencia_bloqueio_confirmada=False, publicacao_autorizada=False)
+        return dict(estado="BLOQUEADO", codigo=codigo,
+            persistencia_bloqueio_confirmada=True, publicacao_autorizada=False)
 
     def executar_se_devido(self, *, fila, coletar, habilitado=False, intervalo=900, agora=None):
         if habilitado is not True: return dict(estado="DESABILITADO", publicacao_autorizada=False)
@@ -196,79 +335,143 @@ class HistoricoRadar(_HistoricoIsolado):
         if type(instante) not in (int,float) or not 0 <= instante < 10**12: raise ValueError("relogio_radar_invalido")
         with _exclusivo(self.raiz):
             s = self.status()
-            if s["fase"] == "PENDENTE_IMPORTACAO":
+            # A intenção não resolvida tem precedência até sobre recuperação
+            # local: importar um pacote não comprova a conclusão do worker.
+            if s["intencao_pendente"]:
+                return dict(estado="BLOQUEADO",codigo=s["bloqueio"] or "interrupcao_incerta",publicacao_autorizada=False)
+            # Também recupera checkpoints antigos que ficaram com fase PRONTO
+            # após um erro posterior ao commit. O pacote é a fonte durável.
+            if self._conexao.execute("SELECT pendente FROM agenda WHERE id=1").fetchone()[0] is not None:
                 self._importar_pendente(fila)
                 return dict(estado="IMPORTACAO_RECUPERADA", publicacao_autorizada=False)
-            if s["bloqueio"]: return dict(estado="BLOQUEADO", codigo=s["bloqueio"])
-            if s["fase"] == "EM_COLETA":
-                with self._conexao:
-                    self._conexao.execute("UPDATE agenda SET bloqueio='interrupcao_incerta' WHERE id=1")
-                return dict(estado="BLOQUEADO", codigo="interrupcao_incerta")
-            if s["proxima"] > instante: return dict(estado="AGUARDANDO", proxima=s["proxima"])
+            if s["fase"] == "PENDENTE_IMPORTACAO": raise ValueError("importacao_pendente_ausente")
+            if s["bloqueio"]: return dict(estado="BLOQUEADO", codigo=s["bloqueio"], publicacao_autorizada=False)
+            if s["proxima"] > instante: return dict(estado="AGUARDANDO", proxima=s["proxima"], publicacao_autorizada=False)
             config = carregar_json_publico(self._conexao.execute("SELECT configuracao FROM agenda WHERE id=1").fetchone()[0])
             config = validar_categorias(config)
             area = AREAS[s["cursor"]]
+            revisita = self._selecionar_revisita(area, instante)
             recentes = tuple(r[0] for r in self._conexao.execute("SELECT product_id FROM recentes WHERE observado>? ORDER BY observado DESC LIMIT 20", (instante-21600,)))
             with self._conexao:
-                self._conexao.execute("UPDATE agenda SET cursor=?,proxima=?,fase='EM_COLETA' WHERE id=1",
+                self._conexao.execute("BEGIN IMMEDIATE")
+                self._validar()
+                cursor = self._conexao.execute("UPDATE agenda SET cursor=?,proxima=?,fase='EM_COLETA' "
+                    "WHERE id=1 AND fase='PRONTO' AND bloqueio='' AND pendente IS NULL",
                     ((s["cursor"]+1)%8, instante+intervalo))
+                if cursor.rowcount != 1: raise ValueError("intencao_radar_nao_reservada")
+                if revisita is not None:
+                    self._conexao.execute("UPDATE acompanhamentos SET ultima_tentativa=?,proxima=? WHERE chave=?",
+                        (instante, instante+_INTERVALO_REVISITA, _chave_acompanhamento({**revisita,"moeda":"BRL"})))
+            # O worker/provedor só pode ser iniciado depois do commit acima.
+            # Exceção no commit (inclusive resultado incerto) sai sem chamá-lo.
+            conclusao_confirmada = False
+            bloqueio = ""
+            diagnostico_bloqueio = None
             try:
-                resultado = coletar(area, config[area], produtos_recentes=recentes)
+                opcoes = dict(produtos_recentes=recentes)
+                if revisita is not None: opcoes["revisita"] = revisita
+                resultado = coletar(area, config[area], **opcoes)
                 if isinstance(resultado,dict):
                     motivo = resultado.get("motivo")
                     bloqueio = ("acesso_negado" if resultado.get("http_status") in range(400,500)
                         or motivo in {"http_401","http_403","http_429"} else
                         "worker_nao_encerrado" if motivo == "worker_encerramento_nao_confirmado" else
-                        "worker_inconclusivo" if motivo in {"worker_nao_confirmou_resultado","worker_comunicacao_falhou"} else "")
+                        "worker_inconclusivo" if motivo in {"worker_nao_confirmou_resultado","worker_comunicacao_falhou"} else
+                        "interrupcao_incerta" if motivo in {"timeout","falha_conexao","prazo_global_excedido",
+                            "interrompida_pelo_operador"} else "")
                     if bloqueio:
-                        with self._conexao: self._conexao.execute("UPDATE agenda SET bloqueio=? WHERE id=1", (bloqueio,))
+                        diagnostico_bloqueio = self._bloquear_execucao(bloqueio)
+                        if (not diagnostico_bloqueio["persistencia_bloqueio_confirmada"]
+                                or bloqueio in {"worker_nao_encerrado","worker_inconclusivo"}):
+                            return diagnostico_bloqueio
                 if (not isinstance(resultado,dict) or resultado.get("publicacao") is not False
                         or resultado.get("modalidade") != "automatico" or resultado.get("perfil") != "homologacao_coleta"
                         or not isinstance(resultado.get("ofertas"),list) or len(resultado["ofertas"]) > 3):
                     raise ValueError("resultado_radar_invalido")
-                transitoria = resultado.get("motivo") in {"timeout","falha_conexao"} or resultado.get("http_status") in range(500,600)
+                if revisita is not None and any(_identidade(o) != _identidade({**revisita,"moeda":"BRL"})
+                        for o in resultado["ofertas"]):
+                    raise ValueError("revisita_identidade_divergente")
+                if diagnostico_bloqueio and not resultado["ofertas"]: return diagnostico_bloqueio
+                conclusao_confirmada = (not bloqueio and (resultado.get("sucesso") is True
+                    or resultado.get("http_status") in range(500,600)
+                    or resultado.get("http_status") == 200 and resultado.get("motivo") in
+                        {"limite_produtos_atingido","orcamento_http_excedido"}))
+                if not conclusao_confirmada and not bloqueio:
+                    return self._bloquear_execucao("worker_inconclusivo")
+                transitoria = resultado.get("http_status") in range(500,600)
                 if transitoria and not resultado["ofertas"]:
                     raise ConnectionError()
-                self._salvar_pendente(resultado, instante)
+                self._salvar_pendente(resultado, instante, area=area)
                 if transitoria:
                     with self._conexao:
                         self._conexao.execute("UPDATE agenda SET falhas=?,proxima=? WHERE id=1",
                             (min(s["falhas"]+1,100),instante+min(21600,intervalo*2**min(s["falhas"]+1,6))))
             except Exception as erro:
+                if bloqueio:
+                    # Nunca limpar um bloqueio, nem resolver a intenção após
+                    # falha na sua gravação. Sem uma segunda escrita salvadora.
+                    return diagnostico_bloqueio or dict(estado="BLOQUEADO",codigo=bloqueio,publicacao_autorizada=False)
+                if not conclusao_confirmada:
+                    return self._bloquear_execucao("oauth_nao_confirmado" if isinstance(erro,TokenNaoConfirmado)
+                        else "interrupcao_incerta")
                 falhas = min(s["falhas"]+1, 100)
-                with self._conexao:
-                    if isinstance(erro,TokenNaoConfirmado):
-                        self._conexao.execute("UPDATE agenda SET bloqueio='oauth_nao_confirmado' WHERE id=1")
-                    self._conexao.execute("UPDATE agenda SET fase='PRONTO',falhas=?,proxima=? WHERE id=1",
-                        (falhas, instante+min(21600, intervalo*2**min(falhas,6))))
+                try:
+                    with self._conexao:
+                        self._conexao.execute("BEGIN IMMEDIATE")
+                        self._conexao.execute("UPDATE agenda SET fase=CASE WHEN pendente IS NOT NULL "
+                            "THEN 'PENDENTE_IMPORTACAO' ELSE 'PRONTO' END,falhas=?,proxima=? "
+                            "WHERE id=1 AND bloqueio=''",
+                            (falhas, instante+min(21600, intervalo*2**min(falhas,6))))
+                except sqlite3.Error:
+                    return dict(estado="BLOQUEADO",codigo="persistencia_local_nao_confirmada",publicacao_autorizada=False)
                 bloqueio=self.status()["bloqueio"]
-                return dict(estado="BLOQUEADO",codigo=bloqueio) if bloqueio else dict(estado="ADIADO", codigo="coleta_ou_persistencia_nao_confirmada")
+                return dict(estado="BLOQUEADO",codigo=bloqueio,publicacao_autorizada=False) if bloqueio else dict(
+                    estado="ADIADO", codigo="coleta_ou_persistencia_nao_confirmada",publicacao_autorizada=False)
             self._importar_pendente(fila)
             bloqueio=self.status()["bloqueio"]
-            if bloqueio: return dict(estado="BLOQUEADO",codigo=bloqueio)
+            if bloqueio: return dict(estado="BLOQUEADO",codigo=bloqueio,publicacao_autorizada=False)
             return dict(estado="COLETADO_PARCIAL" if transitoria else "COLETADO", area=area, publicacao_autorizada=False)
 
-    def desbloquear(self, confirmacao):
+    def desbloquear(self, confirmacao, *, decisao=None, contexto=None):
         if confirmacao != "REVALIDAR_RADAR": raise ValueError("confirmacao_radar_invalida")
-        with _exclusivo(self.raiz):
-            self.status()
-            with self._conexao:
-                self._conexao.execute("UPDATE agenda SET bloqueio='',fase=CASE WHEN fase='EM_COLETA' THEN 'PRONTO' ELSE fase END WHERE id=1")
+        if decisao != "CONCLUSAO_E_PERMISSOES_CONFERIDAS": raise ValueError("reconciliacao_explicita_obrigatoria")
+        with _exclusivo(self.raiz), self._conexao:
+            self._conexao.execute("BEGIN IMMEDIATE")
+            s = self.status()
+            if not s["requer_reconciliacao"]: raise ValueError("radar_sem_pendencia_de_reconciliacao")
+            if contexto != s["contexto_reconciliacao"]: raise ValueError("contexto_reconciliacao_alterado")
+            self._conexao.execute("INSERT INTO reconciliacoes(decidido_em,fase_anterior,bloqueio_anterior,decisao) VALUES(?,?,?,?)",
+                (datetime.now(timezone.utc).isoformat(),s["fase"],s["bloqueio"],decisao))
+            self._conexao.execute("UPDATE agenda SET bloqueio='',fase=CASE WHEN fase='EM_COLETA' THEN 'PRONTO' ELSE fase END WHERE id=1")
 
     def oportunidades(self, fila):
         """Ranking consultivo local; nunca elegibilidade comercial ou envio."""
+        with self._snapshot_leitura():
+            return self._oportunidades_no_snapshot(fila)
+
+    def _oportunidades_no_snapshot(self, fila):
         resultado=[]
         for f in fila.listar():
             if f["estado"] == "REJEITADO_MANUALMENTE": continue
             o={**f["oferta"],"variacao":{"id":f["oferta"]["variation_id"]}}
             if any(o[k] is None for k in ("product_id","item_id","vendedor")): continue
-            c=self.comparar_observado(o)
+            ultima=self.ultima_observacao(o)
+            if ultima:
+                o.update(preco=ultima["price"], observado_em=ultima["observado_em"], product_id=ultima["product_id"])
+            avaliacao=self.diagnosticar_observado(o)
+            c=avaliacao["comparacao"]
             nominal=gift_card_nominal(o)
             resultado.append(dict(id=f["id"],product_id=o["product_id"],item_id=o["item_id"],preco=o["preco"],
-                comparacao=c, gift_card_nominal=nominal,
-                motivo="gift_card_valor_nominal" if nominal else "queda_apenas_observada" if c["queda_observada"] else "vantagem_nao_demonstrada",
+                vendedor=o["vendedor"], variation_id=o["variation_id"],
+                comparacao=c, diagnostico=avaliacao["diagnostico"], gift_card_nominal=nominal,
+                snapshot_revisao=dict(preco=f["oferta"]["preco"], observado_em=f["oferta"]["observado_em"],
+                    contexto=f["contexto"], estado=f["estado"]),
+                revisao_desatualizada=any(o[k] != f["oferta"][k] for k in ("preco","observado_em","product_id")),
+                motivo="gift_card_valor_nominal" if nominal else "historico_observado_insuficiente" if not c["historico_observado_suficiente"]
+                    else "queda_apenas_observada" if c["queda_observada"] else "sem_queda_observada",
                 publicacao_autorizada=False))
-        resultado.sort(key=lambda r:(not r["gift_card_nominal"],r["comparacao"]["queda_observada"]),reverse=True)
+        resultado.sort(key=lambda r:(not r["gift_card_nominal"],r["comparacao"]["queda_observada"],
+            r["comparacao"]["historico_observado_suficiente"],r["diagnostico"]["ultima_observacao"] or ""),reverse=True)
         vistos, diversos=set(),[]
         for r in resultado:
             if r["product_id"] not in vistos:
@@ -303,9 +506,9 @@ def abrir_radar(diretorio, *, categorias=None):
             with closing(sqlite3.connect(banco)) as con, con:
                 con.execute("BEGIN IMMEDIATE")
                 _HistoricoIsolado(con)
-                con.execute(_ESTADO); con.execute(_RECENTES)
+                con.execute(_ESTADO); con.execute(_RECENTES); con.execute(_ACOMPANHAMENTOS); con.execute(_RECONCILIACOES)
                 con.execute("INSERT INTO agenda VALUES(1,?,0,0,'PRONTO','',0,NULL)", (_json(config),))
-                con.execute(f"PRAGMA application_id={_APP}"); con.execute("PRAGMA user_version=1")
+                con.execute(f"PRAGMA application_id={_APP}"); con.execute("PRAGMA user_version=3")
             with os.fdopen(os.open(marca,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"wb") as arq:
                 arq.write(_MARCA); arq.flush(); os.fsync(arq.fileno())
         if not banco.exists() or not marca.exists() or marca.stat().st_size != len(_MARCA) or marca.read_bytes() != _MARCA:
@@ -313,10 +516,29 @@ def abrir_radar(diretorio, *, categorias=None):
     con = sqlite3.connect(banco.as_uri()+"?mode=rw", uri=True, timeout=5)
     try:
         historico = HistoricoRadar(con, raiz)
-        historico.status()
-        if categorias is not None:
-            guardada = carregar_json_publico(con.execute("SELECT configuracao FROM agenda WHERE id=1").fetchone()[0])
-            if guardada != validar_categorias(categorias): raise ValueError("configuracao_radar_divergente")
+        with _exclusivo(raiz), con:
+            con.execute("BEGIN IMMEDIATE")
+            versao = con.execute("PRAGMA user_version").fetchone()[0]
+            if versao in (1,2):
+                # Atualização aditiva somente da base dedicada reconhecida.
+                # Conferir o contrato inteiro antes de executar qualquer DDL.
+                objetos = con.execute("SELECT name,type,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY name").fetchall()
+                if con.execute("PRAGMA application_id").fetchone()[0] != _APP or objetos != _objetos_esperados(versao):
+                    raise ValueError("esquema_radar_incompativel")
+                if versao == 1:
+                    con.execute(_ACOMPANHAMENTOS)
+                    for linha in con.execute("SELECT item_id,product_id,seller_id,variation_id,observado_em "
+                            "FROM observacoes_preco WHERE grau_verificacao='OBSERVADO' ORDER BY observado_em"):
+                        item, produto, vendedor, variacao, observado = linha
+                        oferta = dict(item_id=item, product_id=produto, vendedor=vendedor,
+                            variacao=dict(id=variacao), moeda="BRL", observado_em=observado)
+                        historico._acompanhar(oferta, _instante(observado).timestamp())
+                con.execute(_RECONCILIACOES)
+                con.execute("PRAGMA user_version=3")
+            historico.status()
+            if categorias is not None:
+                guardada = carregar_json_publico(con.execute("SELECT configuracao FROM agenda WHERE id=1").fetchone()[0])
+                if guardada != validar_categorias(categorias): raise ValueError("configuracao_radar_divergente")
         yield historico
     finally: con.close()
 
@@ -325,7 +547,7 @@ def criar_coletor(provedor_token, *, renovacao_autorizada=False):
     """Interface futura: o provedor deve respeitar lock/journal OAuth existentes."""
     if not callable(provedor_token) or type(renovacao_autorizada) is not bool:
         raise ValueError("provedor_token_invalido")
-    def coletar(area, categoria, *, produtos_recentes):
+    def coletar(area, categoria, *, produtos_recentes, revisita=None):
         from types import SimpleNamespace
         from homologar_coleta import _supervisionar
         token = ""
@@ -337,6 +559,7 @@ def criar_coletor(provedor_token, *, renovacao_autorizada=False):
             args = SimpleNamespace(termo=area, modalidade="automatico", categoria=categoria,
                 sem_tendencias=False, max_produtos=3, max_ofertas=3, evidencias_publicas=True,
                 verificar_evidencias=False, ignorar_produto=produtos_recentes)
+            args.revisita = revisita
             return _supervisionar(args, token)
         finally: token = ""
     return coletar
@@ -368,7 +591,10 @@ def main(argv=None):
                 print(_json(dict(oportunidades=h.oportunidades(FilaRevisaoPersistente(args.diretorio_revisao)))))
                 return 0
             if args.acao == "desbloquear":
-                h.desbloquear(input("Após reconciliar a falha e homologar permissões, digite REVALIDAR_RADAR: "))
+                contexto = h.status()["contexto_reconciliacao"]
+                decisao=input("Somente após conferir conclusão do worker, resposta e permissões, digite CONCLUSAO_E_PERMISSOES_CONFERIDAS: ")
+                h.desbloquear(input("Para registrar a decisão e liberar a agenda, digite REVALIDAR_RADAR: "),
+                    decisao=decisao,contexto=contexto)
                 return 0
             if not args.diretorio_revisao or not sys.stdin.isatty(): raise ValueError("terminal_e_revisao_obrigatorios")
             if input("Autorize AUTORIZAR_RADAR_SEM_PUBLICACAO: ") != "AUTORIZAR_RADAR_SEM_PUBLICACAO": return 2

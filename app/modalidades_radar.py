@@ -9,6 +9,23 @@ def coletar_modalidade(perfil):
         raise ValueError("modalidade_exige_perfil_ativo")
     import radar_mercadolivrre as radar
     headers = {}  # O transporte protegido injeta autenticação; nunca recebe token aqui.
+    if perfil.revisita is not None:
+        # Consulta de catálogo já homologada. Nenhum /items, fallback ou ranking
+        # adicional: o mesmo orçamento do perfil cobre toda a revisita.
+        perfil.restante()
+        if perfil.produtos >= perfil.max_produtos: perfil.falhar("limite_produtos_atingido")
+        perfil.categorias.add(perfil.categoria_id)
+        produto_id = perfil.revisita["product_id"]
+        perfil.produtos += 1
+        perfil._produtos_consultados.add(produto_id)
+        produto = radar.buscar_detalhes_produto(produto_id,headers,deadline=perfil.deadline)
+        if produto is None: perfil.falhar("resposta_incompativel")
+        perfil.produto_selecionado = produto
+        perfil.busca.update(fonte="acompanhamento_catalogo",conclusao="revisita")
+        ofertas = radar.buscar_ofertas(produto_id,headers,deadline=perfil.deadline)
+        if not ofertas: perfil.busca["conclusao"] = "anuncio_acompanhado_ausente"
+        perfil.restante()
+        return
     if perfil.modalidade == "especifica":
         resposta = radar.get_ml(radar.BASE_URL + "/products/search", headers=headers,
             params=dict(site_id="MLB", status="active", q=perfil.termo, limit="10"), deadline=perfil.deadline)

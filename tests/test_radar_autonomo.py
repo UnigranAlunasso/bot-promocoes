@@ -26,7 +26,7 @@ class RadarAutonomoTest(unittest.TestCase):
             ofertas=[self.oferta], ordem_revisao=[0], sucesso=True, http_status=200, motivo=None)
         self.chamadas = []
 
-    def coletar(self, area, categoria, *, produtos_recentes):
+    def coletar(self, area, categoria, *, produtos_recentes, revisita=None):
         self.chamadas.append((area,categoria,produtos_recentes))
         return deepcopy(self.resultado)
 
@@ -71,13 +71,14 @@ class RadarAutonomoTest(unittest.TestCase):
             self.executar(h)
             self.assertEqual(self.executar(h,agora=100000)["estado"],"BLOQUEADO")
 
-    def test_falha_rede_aguarda_backoff_sem_retry_imediato(self):
+    def test_falha_rede_sem_conclusao_confirmada_bloqueia_sem_retry(self):
         self.resultado.update(sucesso=False,motivo="falha_conexao",ofertas=[],ordem_revisao=[],http_status=None)
         with self.abrir() as h:
-            self.assertEqual(self.executar(h)["estado"],"ADIADO")
-            self.assertEqual(self.executar(h,agora=10900)["estado"],"AGUARDANDO")
+            self.assertEqual(self.executar(h)["estado"],"BLOQUEADO")
+            self.assertEqual(self.executar(h,agora=10900)["estado"],"BLOQUEADO")
             self.resultado.update(sucesso=True,motivo=None,http_status=200)
-            self.assertEqual(self.executar(h,agora=11800)["estado"],"COLETADO")
+            self.assertEqual(self.executar(h,agora=11800)["estado"],"BLOQUEADO")
+        self.assertEqual(len(self.chamadas),1)
 
     def test_crash_durante_coleta_exige_reconciliacao_sem_repetir(self):
         with self.abrir() as h:
@@ -192,7 +193,7 @@ class RadarAutonomoTest(unittest.TestCase):
         self.fila.adicionar({**self.oferta,"item_id":"MLB910002","product_id":"MLB910001","nome":"Gift Card R$ 100"})
         with self.abrir() as h:
             lista=h.oportunidades(self.fila)
-        self.assertEqual(lista[0]["motivo"],"vantagem_nao_demonstrada")
+        self.assertEqual(lista[0]["motivo"],"historico_observado_insuficiente")
         self.assertEqual(lista[-1]["motivo"],"gift_card_valor_nominal")
         self.assertTrue(all(not r["publicacao_autorizada"] for r in lista))
 
@@ -205,11 +206,11 @@ class RadarAutonomoTest(unittest.TestCase):
                 self.assertEqual(self.executar(h,agora=10000 if modo=="DELETE" else 100000)["estado"],"ADIADO")
                 self.assertFalse(h.listar(self.oferta,grau_verificacao="OBSERVADO"))
 
-    def test_timeout_posterior_preserva_resultados_validos_com_espera(self):
+    def test_timeout_posterior_preserva_resultados_validos_mas_exige_reconciliacao(self):
         self.resultado.update(sucesso=False,motivo="timeout")
         with self.abrir() as h:
-            self.assertEqual(self.executar(h)["estado"],"COLETADO_PARCIAL")
-            self.assertEqual(self.executar(h,agora=10900)["estado"],"AGUARDANDO")
+            self.assertEqual(self.executar(h)["estado"],"BLOQUEADO")
+            self.assertEqual(self.executar(h,agora=10900)["estado"],"BLOQUEADO")
             self.assertEqual(len(h.listar(self.oferta,grau_verificacao="OBSERVADO")),1)
         self.assertEqual(len(self.fila.listar()),1)
 

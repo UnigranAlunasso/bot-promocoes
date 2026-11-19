@@ -93,7 +93,7 @@ class PerfilColeta:
 
     def __init__(self, termo, token, *, max_produtos=1, max_ofertas=3,
                  transporte=None, relogio=time.monotonic, verificar_evidencias=False, evidencias_publicas=False,
-                 modalidade="ranking", categoria_id=None, usar_tendencias=True, produtos_recentes=()):
+                 modalidade="ranking", categoria_id=None, usar_tendencias=True, produtos_recentes=(), revisita=None):
         if (not isinstance(termo, str) or not 2 <= len(termo.strip()) <= 80
                 or any(ord(c) < 32 for c in termo)):
             raise ConfiguracaoColetaInvalida("perfil_configuracao_invalida", "configuracao_perfil")
@@ -117,6 +117,17 @@ class PerfilColeta:
                 or produtos_recentes and modalidade != "automatico"):
             raise ConfiguracaoColetaInvalida("perfil_configuracao_invalida", "configuracao_perfil")
         self.produtos_ignorados = set(produtos_recentes)
+        if revisita is not None:
+            from persistencia_observacoes import _identidade
+            try:
+                if (modalidade != "automatico" or not isinstance(revisita,dict)
+                        or set(revisita) != {"item_id","product_id","vendedor","variacao"}
+                        or not isinstance(revisita["variacao"],dict) or set(revisita["variacao"]) != {"id"}):
+                    raise ValueError()
+                _identidade({**revisita,"moeda":"BRL"})
+            except (ValueError,TypeError,KeyError):
+                raise ConfiguracaoColetaInvalida("revisita_configuracao_invalida","configuracao_perfil") from None
+        self.revisita = deepcopy(revisita)
         self.max_produtos, self.max_ofertas = max_produtos, max_ofertas
         self.transporte, self.relogio = transporte, relogio
         self.inicio = relogio()

@@ -22,6 +22,17 @@ O adaptador permanente aceita **somente OBSERVADO**, nunca provas comerciais.
 Não mistura registros comerciais verificados, nem transfere dados de bancos antigos.
 Não existe remoção automática de capturas ou política nova de retenção histórica.
 
+A versão atual do esquema dedicado é **3**. Na próxima abertura autorizada de
+uma base v1 reconhecida, a atualização aditiva cria `acompanhamentos` e recupera
+as identidades já presentes em `observacoes_preco`. Bases v1 e v2 reconhecidas
+recebem também `reconciliacoes`, para registrar liberações explícitas da agenda.
+Capturas, acompanhamentos, agenda, bloqueios e pacotes pendentes são preservados.
+DDL, preenchimento e validação final ficam
+na mesma transação; falha reverte a atualização. Bases sem marca ou com esquema
+desconhecido continuam bloqueadas. Isso vale também para a abertura por `status`
+ou `oportunidades`; bases v1/v2 ainda exigem essa atualização local. Nesta rodada
+a atualização foi executada exclusivamente em bancos temporários de teste.
+
 São persistidos o mapa público de categorias, o cursor, a próxima execução,
 falhas, bloqueios, capturas e uma importação local pendente. O resultado remoto
 é reduzido aos campos públicos de oferta; não armazena token, headers, corpo
@@ -50,7 +61,8 @@ O usuário deve fornecer um JSON público, com **exatamente** estas oito chaves:
 O exemplo tem placeholders inválidos: substitua pelos IDs distintos confirmados
 na API/documentação oficial. O formato não prova que um ID existe nem que a área
 foi corretamente escolhida; o coletor existente consulta a categoria e confirma
-o ID a cada execução. O mapa não pode mudar silenciosamente depois da criação.
+o ID nos ciclos de descoberta. Revisitas usam o produto já acompanhado. O mapa
+não pode mudar silenciosamente depois da criação.
 Uma alteração futura de mapa exige procedimento específico; não recrie a base
 para zerar o cursor ou desbloquear problemas.
 
@@ -95,35 +107,85 @@ desconhecidas como desconhecidas; erros de acesso não acionam alternativas.
 
 ## Recuperação e negativas de acesso
 
-- Timeout/falha de conexão conhecida ou HTTP 5xx sem resultados válidos adiam o
-  próximo ciclo: espera progressiva, limitada a seis horas. Não repetem o GET
+- Antes de chamar o provedor/worker/coletor, a agenda confirma uma intenção
+  durável: `fase=EM_COLETA`, cursor e próximo horário, numa transação própria
+  `BEGIN IMMEDIATE`. Qualquer erro nesse UPDATE ou commit impede a chamada.
+  Se o commit ficar incerto, a execução termina sem iniciar o worker.
+- HTTP 5xx com resultado conclusivo do worker adia o próximo ciclo: espera
+  progressiva, limitada a seis horas. Não repete o GET
   no mesmo ciclo. A rotação avança; não recomeça imediatamente a mesma categoria.
+- Timeout, falha de conexão ou resposta não conclusiva não provam que uma chamada
+  falhou antes de chegar à API. Agora bloqueiam para reconciliação; não retomam
+  automaticamente por backoff, mesmo depois de reiniciar. Isso é uma mudança
+  intencional em relação à versão anterior.
 - Capturas válidas anteriores a uma falha posterior são preservadas como
-  observadas e podem ir para revisão; o próximo ciclo ainda aguarda a espera.
+  observadas e podem ir para revisão. A importação local não remove o bloqueio.
 - HTTP 4xx, inclusive 401/403/429, persistem `acesso_negado` e bloqueiam novas
   chamadas, inclusive após reiniciar. Nem aguardar o intervalo desbloqueia.
+  Se a gravação desse bloqueio falhar, a intenção EM_COLETA já confirmada não é
+  apagada: ela própria impede qualquer nova chamada. Não se depende de uma
+  segunda escrita SQLite para preservar a segurança.
 - Falhas de token/provedor bloqueiam `oauth_nao_confirmado`. Resultado ou término
   de worker não confirmados também bloqueiam. Não se presume que a chamada falhou.
 - Se o processo morrer em `EM_COLETA`, sem resultado durável, a próxima execução
-  registra `interrupcao_incerta` e não acessa a API. É necessária conferência humana:
+  retorna `interrupcao_incerta` e não acessa a API, sem precisar gravar outro
+  bloqueio. É necessária conferência humana:
   não se sabe se uma negativa de acesso foi recebida antes da interrupção.
 - Após salvar capturas e pacote pendente, a revisão é importada separadamente.
   Uma interrupção nessa janela é recuperada localmente, sem HTTP novo. Replay
   da captura é idempotente e a revisão mantém um candidato por identidade.
+  O pacote confirmado não pode ser sobrescrito. Mesmo um checkpoint antigo com
+  fase PRONTO é recuperado quando seu pacote está presente. Uma falha SQLite
+  depois do commit das capturas não pode redefini-lo como coleta nova.
+  A limpeza só ocorre após confirmar a importação local e conferir o pacote
+  exato; se a confirmação se perder, a importação pode ser repetida localmente.
+  Uma intenção EM_COLETA tem precedência: mesmo que exista pacote pendente,
+  ele fica preservado e sua importação aguarda reconciliação. Importar dados
+  não é prova de que o worker terminou.
 - SQLite e a revisão são bancos separados: não há transação distribuída. Uma
   confirmação local perdida não prova que a importação não aconteceu. Não apagar
   bancos para resolver uma incerteza. Capturas e decisões anteriores são preservadas.
 
-`status` não renova token ou resolve journal. Após reconciliação e nova homologação,
-o usuário poderá usar `desbloquear --diretorio .\radar_autonomo`, confirmando
-`REVALIDAR_RADAR`. Isso limpa somente o bloqueio local da agenda; não toca em
-journals, tokens ou reservas de publicação. Não deve ser usado para contornar 403.
+`status` informa `intencao_pendente`, `requer_reconciliacao` e um contexto opaco
+da pendência. `bloqueio` vazio não libera uma intenção EM_COLETA. A leitura não
+renova token ou resolve journal. Um diagnóstico de bloqueio pode trazer
+`persistencia_bloqueio_confirmada=false`: isso não significa liberação nem
+confirma que o UPDATE deixou de ser confirmado; a intenção anterior continua
+sendo a proteção durável.
+
+Somente após conferir o término do worker, o resultado anterior e as permissões
+pelos meios legítimos, o usuário poderá reconciliar explicitamente:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B app\radar_autonomo.py desbloquear --diretorio .\radar_autonomo
+```
+
+O terminal exige, sem preencher respostas automaticamente:
+
+1. `CONCLUSAO_E_PERMISSOES_CONFERIDAS`.
+2. `REVALIDAR_RADAR`.
+
+O contexto capturado antes dos prompts deve continuar igual dentro da transação.
+Uma confirmação antiga não libera uma execução posterior. Pela API Python,
+`desbloquear` exige `decisao` e `contexto` explicitamente; a chamada antiga com
+apenas a frase não libera mais a agenda.
+
+Registro e liberação são confirmados juntos. `reconciliacoes` guarda somente
+data UTC, fase anterior, bloqueio anterior e o código da decisão humana. Não
+contém corpo HTTP, credenciais ou texto livre; não há remoção automática desse
+histórico. Se INSERT, UPDATE ou commit falhar, não se presume liberação: é preciso
+consultar o estado antes de qualquer outra ação. A reconciliação não executa
+coleta, não resolve OAuth e não limpa reservas/publicações. Não deve ser usada
+para contornar 403. Após liberar, iniciar coleta ainda exige autorização própria.
+Esta implementação não fez nenhuma reconciliação no armazenamento real.
 
 ## Comparação e oportunidades
 
 O comparador lê somente o mesmo anúncio, produto, vendedor, variação declarada e
-BRL, em 30 dias anteriores à captura atual. Exige pelo menos dois dias distintos
-separados por 24 horas e preço atual abaixo do menor anterior. Mesmo assim, o
+BRL, em 30 dias anteriores à captura atual. Exige **duas observações anteriores**,
+em dois dias UTC distintos, separadas por pelo menos 24 horas. Duas capturas no
+total ainda não bastam: é necessário o histórico anterior e a captura atual.
+Só identifica queda quando o preço atual é inferior ao menor anterior. O
 resultado é **queda observada**, com `desconto_comercial_comprovado=false`.
 Preço observado não prova estoque, variação, reputação ou desconto comercial.
 
@@ -137,8 +199,9 @@ Nenhum desses critérios é aprovação e gift cards não são apagados automati
 
 Os últimos 20 produtos observados em seis horas são enviados ao worker como IDs
 públicos a ignorar, evitando buscar sempre o primeiro do ranking. Depois dessa
-janela podem ser observados novamente para acompanhar preços. Se todos os
-candidatos estiverem recentes, o ciclo pode ficar vazio sem aumentar os limites.
+janela podem ser observados novamente na descoberta. Essa exclusão não bloqueia
+a revisita planejada de uma identidade conhecida. Se todos os candidatos da
+descoberta estiverem recentes, o ciclo pode ficar vazio sem aumentar os limites.
 
 Ranking consultivo local:
 
@@ -146,11 +209,104 @@ Ranking consultivo local:
 .\.venv\Scripts\python.exe -X utf8 -B app\radar_autonomo.py oportunidades --diretorio .\radar_autonomo --diretorio-revisao .\revisao_manual
 ```
 
-Ele informa queda apenas observada, vantagem não demonstrada e gift card nominal,
-diversificando por produto. Não revalida reputação/estoque e não autoriza publicar.
+O comando lê a **última captura persistida de cada identidade exata**
+`item_id + vendedor + variation_id`, em vez de usar somente a data/preço da ficha.
+Se o Product ID mudou, usa a nova série do catálogo sem misturar os dois produtos.
+NULL continua distinto de uma variação concreta e não comprova uma opção/cor.
+
+A saída mantém `preco` como preço observado atual, `comparacao` e
+`publicacao_autorizada=false`. Acrescenta vendedor, variação e `diagnostico`:
+
+| Campo | Significado |
+| --- | --- |
+| `quantidade_observacoes` | Total persistido da série exata, exclusivamente OBSERVADO |
+| `primeira_observacao`, `ultima_observacao` | Extremos dessa série, em UTC |
+| `dias_distintos` | Quantidade de datas UTC da série total |
+| `menor_preco_observado` | Menor preço da série total, incluindo a captura atual; não é alegação publicitária |
+| `preco_atual_observado` | Preço usado na análise; NULL quando não há captura persistida |
+| `intervalo_observacoes_horas` | Amplitude entre os extremos da série total |
+| `quantidade_anteriores_comparaveis`, `dias_anteriores_distintos` | Cobertura anterior à atual, somente nos 30 dias |
+| `primeira_anterior`, `ultima_anterior`, `intervalo_anteriores_horas` | Extremos e intervalo da janela anterior |
+| `menor_preco_anterior` | Referência anterior disponível, ainda que insuficiente para concluir queda |
+| `motivo_insuficiencia` | Código exato de insuficiência; NULL quando os critérios foram atendidos |
+
+Códigos: `sem_observacoes_persistidas`,
+`menos_de_duas_observacoes_anteriores`, `dias_anteriores_insuficientes`,
+`intervalo_anterior_menor_24h` e `excesso_observacoes_na_janela`.
+O limite conservador de 1.000 observações anteriores continua válido, sem
+carregar um corpo de histórico ilimitado em memória.
+
+`comparacao.menor_preco_observado` conserva o contrato anterior: mínimo dos
+preços anteriores **somente quando há suficiência**. Ele difere do mínimo bruto
+em `diagnostico`. `motivo=historico_observado_insuficiente` distingue ausência
+de base comparável de `sem_queda_observada`. O booleano legado
+`queda_observada=false` sozinho não demonstra que o preço não caiu.
+
+`snapshot_revisao` informa o preço/data/contexto/estado originais e
+`revisao_desatualizada` indica diferença para a captura usada. Esta consulta não
+escreve na ficha nem renova sua aprovação. Um novo preço não herda autorização
+para publicar. A diversificação por produto prioriza queda, suficiência e
+frescor, sem ocultar uma referência suficiente atrás de outra insuficiente.
+Gift cards nominais continuam despriorizados. Reputação e estoque não são
+revalidados por esse comando e nenhuma publicação é autorizada.
+
+Captura recente, mínimos e agregados são lidos dentro da mesma transação SQLite
+de leitura (`BEGIN DEFERRED`). O diagnóstico isolado também usa snapshot. Se o
+chamador já tem transação, a leitura participa dela sem confirmar ou descartar
+seu trabalho. Em WAL um escritor pode confirmar novos dados enquanto a consulta
+continua vendo o snapshot inicial; em DELETE seu commit pode precisar aguardar
+o fim da leitura. Não há repetição HTTP para resolver essa disputa local.
+A revisão usa seu próprio banco: não se promete snapshot distribuído entre os
+dois arquivos. A consulta não altera a ficha ou sua aprovação humana.
 Afiliados em lote e a publicação assistida continuam etapas separadas, com
 conferência recente, link, mensagem, canal e aprovação individual. Tentativas
 incertas/consumidas de publicação não são desbloqueadas pelo radar.
+
+## Revisitas persistentes
+
+Cada captura válida passa a acompanhar a identidade exata em `acompanhamentos`.
+Replay da mesma captura não adia continuamente sua revisita. A área da primeira
+descoberta é preservada mesmo quando o produto reaparece em outra categoria.
+Na atualização de bases v1 a área não era conhecida: essas identidades ficam
+sem área e podem ocupar um ciclo de qualquer categoria, sem inventar categoria.
+
+Antes de cada ciclo, a agenda procura uma identidade com revisita vencida da
+área atual (ou legada sem área). Dentro da lista limitada de 32 vencidas mais
+antigas, prioriza falta de cobertura histórica. Se houver alvo, faz **uma
+revisita em lugar da descoberta**; caso contrário, executa a descoberta normal.
+O cursor das oito categorias avança nos dois casos. Tentativa e próximo horário
+são persistidos antes do worker; reiniciar não provoca repetição imediata.
+
+O intervalo mínimo por identidade é seis horas, aproveitando a janela já usada
+para produtos recentes. Com intervalo global de 900 segundos, cada categoria
+tem um ciclo ideal a cada duas horas. Mais identidades acompanhadas e pausas
+aumentam a espera; não há promessa de revisar todo anúncio a cada seis horas.
+Com muitas identidades vencidas, ciclos de descoberta cedem espaço às revisitas.
+
+O coletor protegido reutiliza `buscar_detalhes_produto` e `buscar_ofertas`:
+
+1. GET `/products/{product_id}`.
+2. GET `/products/{product_id}/items`.
+3. Consulta pública do vendedor já existente, quando habilitada e disponível.
+
+Não chama `/items/{id}` ou `/items/bulk`, não busca endpoint alternativo após
+negativa e não usa scraping. O filtro do anúncio/vendedor/variação ocorre antes
+de selecionar as três ofertas processadas. Se a identidade não estiver na lista
+recebida, registra `busca.conclusao=anuncio_acompanhado_ausente`, sem substituí-la
+por outro vendedor ou variação. A ausência não comprova estoque zero.
+
+Cada ciclo continua sob **12 GETs, 60 segundos, até três produtos e três ofertas**,
+com streaming, limites de resposta, cache de vendedores, sem retry/redirect.
+Na revisita consulta somente um produto e processa a identidade escolhida. Não
+faz descoberta adicional para preencher a quota. 401/403/429 bloqueiam a agenda;
+não há retry automático após reinício. O callback injetado de `criar_coletor`
+agora aceita `revisita=None`, contendo somente os IDs públicos quando presente.
+
+A API pode omitir o anúncio da resposta de catálogo ou recusar acesso. Nesse
+caso não há captura fictícia. A revisita melhora a cobertura quando os dados
+autorizados existem, mas não comprova estoque, variação ou desconto comercial.
+Agendamento permanece desabilitado por padrão e nenhuma execução real foi
+realizada nesta implementação.
 
 ## VPS Linux e renovação futura
 
@@ -182,7 +338,36 @@ separadamente, o provedor privado para funcionamento sem intervenção.
 
 ## Validação offline desta entrega
 
-**308 testes distintos aprovados**, sem executar a suíte completa: 25 do radar
+Nesta rodada, **20 testes novos de intenção e snapshot** passaram. Antes da
+correção, os testes reproduziram a perda de bloqueio e a mistura de preço/data
+em DELETE/WAL. Os testes atuais comprovam 401/403/429 com falha no UPDATE do
+bloqueio, fechamento/reabertura sem nova chamada, intenção confirmada antes do
+callback, falhas de commit, reconciliação vinculada e registrada, precedência
+da intenção sobre o pacote pendente e snapshots concorrentes coerentes. As
+regressões direcionadas anteriores também passaram. A suíte completa do código
+final passou com **1.128 testes**, sem falhas ou testes ignorados, em 388,508
+segundos: os 1.108 anteriores e os 20 novos. `git diff --check` e as checagens
+separadas dos arquivos novos passaram. Alterações locais, sem commit ou push.
+
+Na implementação anterior de correções do histórico, foram aprovados **1.108 testes na
+suíte completa**, sem falhas ou testes ignorados, incluindo os 23 testes da
+auditoria e **30 novos** de histórico contínuo. Os três defeitos foram
+reproduzidos antes da correção e convertidos em regressões. Foram exercitados
+rollback e resultado de commit perdido em DELETE/WAL, replay de importação,
+reinício, preservação de decisões, última captura, diagnóstico, revisita e
+orçamento do transporte. `git diff --check` passou; nenhum banco real ou
+credencial foi acessado e não houve chamada externa.
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_historico_continuo.py -b
+.\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_auditoria_historico_precos.py -b
+.\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_radar_intencao_snapshot.py -b
+.\.venv\Scripts\python.exe -X utf8 -X faulthandler -B -m unittest discover -s tests -p 'test_*.py' -b
+git diff --check
+```
+
+Resultado histórico da primeira entrega: **308 testes distintos aprovados**,
+sem executar a suíte completa: 25 do radar
 autônomo, 89 de coleta/evidências, 16 de modalidades, 23 de persistência de
 observações, 35 de histórico, 12 de busca, 11 de afiliados em lote, 33 de publicação
 assistida, 34 de revisão persistente e 30 de ciclo completo simulado. São 27
@@ -199,7 +384,8 @@ git diff --check
 
 Nenhum arquivo de credenciais, `.env`, banco operacional, journal ou sessão foi
 consultado; nenhuma coleta/publicação real, renovação OAuth, commit ou push.
-As alterações anteriores foram preservadas. Não há migração automática de bancos
-temporários/legados, exclusão de capturas, mudança de retenção ou desbloqueio de
+As alterações anteriores foram preservadas. Não há adoção de bancos temporários
+ou alheios; a atualização aditiva v1/v2 → v3 é restrita à base dedicada reconhecida,
+conforme descrito acima. Não há exclusão de capturas, mudança de retenção ou desbloqueio de
 publicações anteriores. Fila de revisão cheia ou importação inválida bloqueia
 novas coletas até recuperação local; não apaga candidatos para abrir espaço.

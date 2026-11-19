@@ -21,7 +21,7 @@ import warnings
 
 def executar_homologacao(termo, token, *, max_produtos=1, max_ofertas=3,
                          transporte=None, relogio=None, verificar_evidencias=False, evidencias_publicas=False,
-                         modalidade="ranking", categoria_id=None, usar_tendencias=True, produtos_recentes=()):
+                         modalidade="ranking", categoria_id=None, usar_tendencias=True, produtos_recentes=(), revisita=None):
     """Núcleo isolado, com injeção de transporte/relógio para testes offline.
 
     Para rede real, usar exclusivamente a CLI supervisionada abaixo.
@@ -29,7 +29,8 @@ def executar_homologacao(termo, token, *, max_produtos=1, max_ofertas=3,
     from perfil_coleta import PerfilColeta, InterromperColeta, ViolacaoColeta
     opcoes = dict(max_produtos=max_produtos, max_ofertas=max_ofertas, transporte=transporte,
                   verificar_evidencias=verificar_evidencias, evidencias_publicas=evidencias_publicas,
-                  modalidade=modalidade, categoria_id=categoria_id, usar_tendencias=usar_tendencias, produtos_recentes=produtos_recentes)
+                  modalidade=modalidade, categoria_id=categoria_id, usar_tendencias=usar_tendencias,
+                  produtos_recentes=produtos_recentes, revisita=revisita)
     if relogio is not None: opcoes["relogio"] = relogio
     perfil = PerfilColeta(termo, token, **opcoes)
     try:
@@ -95,6 +96,8 @@ def _supervisionar(args, token, *, criar_processo=None):
         if getattr(args, "sem_tendencias", False): comando.append("--sem-tendencias")
         for produto in getattr(args,"ignorar_produto", ()):
             comando.extend(["--ignorar-produto",produto])
+        if getattr(args,"revisita",None) is not None:
+            comando.extend(["--revisitar",json.dumps(args.revisita,allow_nan=False)])
         opcoes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                       text=True, encoding="utf-8", env=ambiente, shell=False)
         if os.name == "nt": opcoes["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -138,6 +141,7 @@ def main(argv=None):
     parser.add_argument("--categoria", help="ID público oficial, obrigatório no radar automático")
     parser.add_argument("--sem-tendencias", action="store_true", help="Somente ranking; escolher antes de qualquer GET")
     parser.add_argument("--ignorar-produto", action="append", default=[], help="ID público recente; máximo 20 no modo automático")
+    parser.add_argument("--revisitar", help="Identidade pública em JSON, reservada pelo radar; sem credenciais")
     parser.add_argument("--max-produtos", type=int, choices=range(1, 4), default=1)
     parser.add_argument("--max-ofertas", type=int, choices=range(1, 4), default=3)
     evidencias = parser.add_mutually_exclusive_group()
@@ -148,6 +152,12 @@ def main(argv=None):
     parser.add_argument("--worker-isolado", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--diretorio-revisao", help="Importa o resultado no banco dedicado, somente após encerrar o worker")
     args = parser.parse_args(argv)
+    args.revisita = None
+    if args.revisitar is not None:
+        args.revisita = carregar_objeto_restrito(args.revisitar,4096)
+        if args.revisita is None:
+            print(json.dumps(_falha("revisita_configuracao_invalida",etapa="configuracao_perfil")))
+            return 2
     if args.worker_isolado:
         if args.diretorio_revisao:
             print(json.dumps(_falha("worker_persistencia_bloqueada", etapa="recepcao_worker")))
@@ -172,7 +182,8 @@ def main(argv=None):
                 resultado = executar_homologacao(args.termo, pacote["token"],
                     max_produtos=args.max_produtos, max_ofertas=args.max_ofertas,
                     verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas,
-                    modalidade=args.modalidade, categoria_id=args.categoria, usar_tendencias=not args.sem_tendencias, produtos_recentes=args.ignorar_produto)
+                    modalidade=args.modalidade, categoria_id=args.categoria, usar_tendencias=not args.sem_tendencias,
+                    produtos_recentes=args.ignorar_produto, revisita=args.revisita)
         except ConfiguracaoColetaInvalida as erro:
             resultado = _falha(erro.codigo, etapa=erro.etapa)
         except Exception:
@@ -197,7 +208,8 @@ def main(argv=None):
                 # Mesma validação anterior, antes de iniciar o worker.
                 PerfilColeta(args.termo, token, max_produtos=args.max_produtos, max_ofertas=args.max_ofertas,
                              verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas,
-                             modalidade=args.modalidade, categoria_id=args.categoria, usar_tendencias=not args.sem_tendencias, produtos_recentes=args.ignorar_produto)
+                             modalidade=args.modalidade, categoria_id=args.categoria, usar_tendencias=not args.sem_tendencias,
+                             produtos_recentes=args.ignorar_produto, revisita=args.revisita)
             except ConfiguracaoColetaInvalida as erro:
                 resultado = _falha(erro.codigo, etapa=erro.etapa)
             except KeyboardInterrupt:
