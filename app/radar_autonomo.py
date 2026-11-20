@@ -43,6 +43,40 @@ def validar_categorias(categorias):
     return {a: categorias[a] for a in AREAS}
 
 
+def _validar_metadados_persistidos(con):
+    """Validação pura do conteúdo, depois de reconhecer o esquema da conexão.
+
+    Não grava, não exige frescor de capturas antigas e não abre a fila persistente.
+    Os envelopes históricos reconhecidos são ofertas, com ordem_revisao opcional.
+    """
+    linha = con.execute("SELECT configuracao,pendente,fase FROM agenda WHERE id=1").fetchone()
+    if linha is None: raise ValueError("estado_radar_invalido")
+    try:
+        config = validar_categorias(carregar_json_publico(linha[0]))
+    except (ValueError,TypeError):
+        raise ValueError("configuracao_persistida_radar_invalida") from None
+    if linha[1] is None:
+        if linha[2] == "PENDENTE_IMPORTACAO": raise ValueError("pacote_pendente_radar_ausente")
+        return config
+    try:
+        from revisao_manual import FilaRevisao
+        pacote = carregar_json_publico(linha[1])
+        if set(pacote) not in ({"ofertas"},{"ofertas","ordem_revisao"}): raise ValueError()
+        if not isinstance(pacote["ofertas"],list) or len(pacote["ofertas"]) > 3: raise ValueError()
+        for oferta in pacote["ofertas"]:
+            _identidade(oferta)
+            if (not set(oferta).issubset(_CAMPOS_OFERTA)
+                    or not preco_catalogo_valido(oferta.get("preco")) or _instante(oferta.get("observado_em")) is None
+                    or not isinstance(oferta.get("variacao"),dict) or "id" not in oferta["variacao"]):
+                raise ValueError()
+        # Modelo em memória: reutiliza regras de ordem, conflitos e normalização
+        # da revisão. Não instala fonte de evidências ou aprovação comercial.
+        FilaRevisao().adicionar_coleta(pacote)
+    except (ValueError,TypeError,KeyError,OverflowError):
+        raise ValueError("pacote_pendente_radar_invalido") from None
+    return config
+
+
 def _json(objeto):
     texto = json.dumps(objeto, ensure_ascii=True, allow_nan=False)
     carregar_json_publico(texto)
@@ -136,7 +170,7 @@ class HistoricoRadar(_HistoricoIsolado):
         r = self._conexao.execute("SELECT cursor,proxima,fase,bloqueio,falhas FROM agenda WHERE id=1").fetchone()
         if (r is None or type(r[0]) is not int or not 0 <= r[0] < 8 or type(r[1]) not in (float,int)
                 or not 0 <= r[1] < 10**12 or r[2] not in {"PRONTO", "EM_COLETA", "PENDENTE_IMPORTACAO"}
-                or r[3] not in {"", "acesso_negado", "oauth_nao_confirmado", "worker_nao_encerrado", "worker_inconclusivo", "interrupcao_incerta"}
+                or r[3] not in {"", "acesso_negado", "http_401", "http_403", "http_429", "oauth_nao_confirmado", "worker_nao_encerrado", "worker_inconclusivo", "interrupcao_incerta"}
                 or type(r[4]) is not int or not 0 <= r[4] <= 100):
             raise ValueError("estado_radar_invalido")
         requer = bool(r[3]) or r[2] == "EM_COLETA"
@@ -144,6 +178,7 @@ class HistoricoRadar(_HistoricoIsolado):
         contexto = hashlib.sha256(_json(dict(cursor=r[0],proxima=r[1],fase=r[2],bloqueio=r[3],
             falhas=r[4],ultima_reconciliacao=ultima)).encode()).hexdigest() if requer else None
         return dict(cursor=r[0], proxima=r[1], fase=r[2], bloqueio=r[3], falhas=r[4],
+            http_status={"http_401":401,"http_403":403,"http_429":429}.get(r[3]),
             intencao_pendente=r[2] == "EM_COLETA", requer_reconciliacao=requer, contexto_reconciliacao=contexto)
 
     def _validar(self):
@@ -380,6 +415,12 @@ class HistoricoRadar(_HistoricoIsolado):
                         "interrupcao_incerta" if motivo in {"timeout","falha_conexao","prazo_global_excedido",
                             "interrompida_pelo_operador"} else "")
                     if bloqueio:
+                        if bloqueio == "acesso_negado":
+                            status_http = resultado.get("http_status")
+                            if type(status_http) is int and status_http in {401,403,429}:
+                                bloqueio = f"http_{status_http}"
+                            elif status_http is None and motivo in {"http_401","http_403","http_429"}:
+                                bloqueio = motivo
                         diagnostico_bloqueio = self._bloquear_execucao(bloqueio)
                         if (not diagnostico_bloqueio["persistencia_bloqueio_confirmada"]
                                 or bloqueio in {"worker_nao_encerrado","worker_inconclusivo"}):
@@ -525,6 +566,7 @@ def abrir_radar(diretorio, *, categorias=None):
                 objetos = con.execute("SELECT name,type,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY name").fetchall()
                 if con.execute("PRAGMA application_id").fetchone()[0] != _APP or objetos != _objetos_esperados(versao):
                     raise ValueError("esquema_radar_incompativel")
+                _validar_metadados_persistidos(con)  # Antes de qualquer DDL/preenchimento.
                 if versao == 1:
                     con.execute(_ACOMPANHAMENTOS)
                     for linha in con.execute("SELECT item_id,product_id,seller_id,variation_id,observado_em "
@@ -536,15 +578,15 @@ def abrir_radar(diretorio, *, categorias=None):
                 con.execute(_RECONCILIACOES)
                 con.execute("PRAGMA user_version=3")
             historico.status()
+            guardada = _validar_metadados_persistidos(con)  # Também v3, antes do commit.
             if categorias is not None:
-                guardada = carregar_json_publico(con.execute("SELECT configuracao FROM agenda WHERE id=1").fetchone()[0])
                 if guardada != validar_categorias(categorias): raise ValueError("configuracao_radar_divergente")
         yield historico
     finally: con.close()
 
 
 def criar_coletor(provedor_token, *, renovacao_autorizada=False):
-    """Interface futura: o provedor deve respeitar lock/journal OAuth existentes."""
+    """Provedor chamado só depois da intenção durável e sem bloqueio anterior."""
     if not callable(provedor_token) or type(renovacao_autorizada) is not bool:
         raise ValueError("provedor_token_invalido")
     def coletar(area, categoria, *, produtos_recentes, revisita=None):
@@ -577,11 +619,16 @@ def main(argv=None):
     p.add_argument("--habilitar-agendamento", action="store_true")
     p.add_argument("--continuo", action="store_true")
     p.add_argument("--intervalo", type=int, default=900)
+    p.add_argument("--oauth-config", help="Caminho absoluto privado explicitamente autorizado; sem busca de .env.")
+    p.add_argument("--autorizar-renovacao-oauth", action="store_true")
+    p.add_argument("--autorizar-radar-sem-publicacao", action="store_true")
     args = p.parse_args(argv)
     if args.acao == "executar" and not args.habilitar_agendamento:
         print('{"estado":"DESABILITADO"}'); return 0
     try:
         if not 300 <= args.intervalo <= 86400: raise ValueError("intervalo_radar_invalido")
+        if (args.autorizar_renovacao_oauth or args.autorizar_radar_sem_publicacao) and not args.oauth_config:
+            raise ValueError("provedor_privado_explicito_obrigatorio")
         config = carregar_json_publico(sys.stdin.buffer.read(1048577)) if args.acao == "inicializar" else None
         with abrir_radar(args.diretorio, categorias=config) as h:
             if args.acao in {"inicializar","status"}: print(_json(h.status())); return 0
@@ -596,17 +643,31 @@ def main(argv=None):
                 h.desbloquear(input("Para registrar a decisão e liberar a agenda, digite REVALIDAR_RADAR: "),
                     decisao=decisao,contexto=contexto)
                 return 0
-            if not args.diretorio_revisao or not sys.stdin.isatty(): raise ValueError("terminal_e_revisao_obrigatorios")
-            if input("Autorize AUTORIZAR_RADAR_SEM_PUBLICACAO: ") != "AUTORIZAR_RADAR_SEM_PUBLICACAO": return 2
-            import getpass
-            import warnings
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                token = getpass.getpass("Access Token temporário (mascarado; sem renovação): ")
+            estado = h.status()
+            if estado["requer_reconciliacao"]:
+                print(_json(dict(estado="BLOQUEADO",codigo=estado["bloqueio"] or "interrupcao_incerta",
+                    http_status=estado["http_status"], publicacao_autorizada=False)))
+                return 2
+            if not args.diretorio_revisao: raise ValueError("revisao_obrigatoria")
+            if not args.autorizar_radar_sem_publicacao:
+                if not sys.stdin.isatty(): raise ValueError("terminal_ou_autorizacao_explicita_obrigatorios")
+                if input("Autorize AUTORIZAR_RADAR_SEM_PUBLICACAO: ") != "AUTORIZAR_RADAR_SEM_PUBLICACAO": return 2
+            token = ""
+            if args.oauth_config:
+                from tokens_radar import ProvedorTokenRadar
+                provedor = ProvedorTokenRadar(args.oauth_config,
+                    renovacao_automatica_autorizada=args.autorizar_renovacao_oauth)
+            else:
+                import getpass
+                import warnings
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    token = getpass.getpass("Access Token temporário (mascarado; sem renovação): ")
+                provedor = lambda **kw: token
             try:
                 from revisao_manual import FilaRevisaoPersistente
                 fila = FilaRevisaoPersistente(args.diretorio_revisao)
-                coletar = criar_coletor(lambda **kw: token)
+                coletar = criar_coletor(provedor,renovacao_autorizada=args.autorizar_renovacao_oauth)
                 while True:
                     r = h.executar_se_devido(fila=fila, coletar=coletar, habilitado=True, intervalo=args.intervalo)
                     print(_json(r), flush=True)

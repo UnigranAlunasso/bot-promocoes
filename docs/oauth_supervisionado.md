@@ -19,6 +19,15 @@ são códigos internos. A CLI de renovação exige opt-in e caminho explícitos.
 `garantir_token_valido` preserva GET `/users/me`, eventual POST `/oauth/token` e
 GET de confirmação; um 403 na verificação não desencadeia renovação.
 
+A CLI PKCE aceita `--config CAMINHO_ABSOLUTO`. Omitir mantém o comportamento
+padrão anterior; a API `executar(caminho_config=...)` não mudou. Usar exatamente
+o armazenamento fornecido ao radar por `--oauth-config`, sem copiar tokens entre
+arquivos e sem separar seus locks/journals. Procedimento e auditoria do callback:
+[preparacao_reautorizacao_pkce.md](preparacao_reautorizacao_pkce.md).
+O callback mínimo e os cabeçalhos estão preparados localmente; sua publicação e
+validação dependem de autorização separada, conforme
+[callback_oauth_seguro.md](callback_oauth_seguro.md).
+
 O perfil de rotação exige Access Token, Refresh Token novo e `expires_in` inteiro
 entre 1 e 31536000 segundos. Não inventa validade nem mantém silenciosamente um
 Refresh Token antigo quando a resposta omite o novo. Tokens devem respeitar o
@@ -57,6 +66,14 @@ diretório. Os três valores de credenciais são confirmados juntos com um únic
 `os.replace` do arquivo de configuração, preservando as outras configurações.
 Alterações detectadas durante a requisição impedem sobrescrever o arquivo.
 
+Em POSIX, cada substituição sincroniza também o diretório pai **depois** de
+`os.replace`, incluindo reserva do journal, candidato e credenciais. Falhar essa
+sincronização impede prosseguir; não há fallback que ignore EINVAL/EIO.
+A remoção final do candidato também sincroniza o diretório. Em Windows permanece
+o mecanismo anterior de flush/fsync do arquivo, substituição e ACL privada;
+não se tenta abrir diretório com `os.open` para fsync. Isso não acrescenta uma
+garantia de resistência a queda de energia no Windows.
+
 ## Estados e falhas
 
 - `access_token_ainda_valido` ou `tokens_ja_atualizados`: nenhuma renovação POST
@@ -85,6 +102,13 @@ Alterações detectadas durante a requisição impedem sobrescrever o arquivo.
   de recuperação existente impede novo POST de renovação.
 - `falha_liberar_bloqueio`: o retorno não declara sucesso. Credenciais podem já
   ter sido confirmadas; reler com supervisão, nunca presumir rollback remoto.
+- `durabilidade_pre_http_nao_confirmada`: a reserva foi substituída localmente,
+  mas não teve a durabilidade confirmada; nenhum POST desta tentativa ocorreu.
+  Não interpretar como ausência de journal gravado nem apagar a pendência.
+- `durabilidade_persistencia_oauth_nao_confirmada`: uma alteração local já
+  ocorreu e seu fsync de diretório falhou. Credenciais/candidato/journal podem
+  conter a nova geração. O código não declara rollback nem restaura tokens
+  antigos. Após possível POST, mantém o bloqueio para reconciliação.
 
 O journal e o arquivo de credenciais não formam uma transação com o provedor.
 Se o servidor rotacionar e a resposta se perder, não há como recuperar os tokens

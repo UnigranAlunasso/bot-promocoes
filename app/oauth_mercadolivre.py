@@ -7,7 +7,7 @@ import warnings
 import webbrowser
 from urllib.parse import urlencode
 
-from credenciais_oauth import ENV_PATH, PREFIXO, ArmazenamentoOAuth, ErroOAuth, digest
+from credenciais_oauth import ENV_PATH, PREFIXO, ArmazenamentoOAuth, ErroOAuth, digest, caminho_absoluto
 from trocar_token import trocar_token
 
 
@@ -135,5 +135,24 @@ def executar(
     return 0 if sucesso else 1
 
 
+def main(argv=None):
+    """CLI explícita; a API executar e seu armazenamento padrão permanecem."""
+    import argparse
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            self.exit(2, "argumentos_oauth_invalidos; nao forneca credenciais em argumentos.\n")
+    parser = Parser(description="Autorização PKCE supervisionada.", allow_abbrev=False)
+    parser.add_argument("--config", metavar="ARQUIVO_PRIVADO",
+        help="Caminho absoluto autorizado; omitido, mantém o armazenamento padrão.")
+    args = parser.parse_args(argv)
+    if args.config is not None:
+        try:
+            caminho_absoluto(args.config)  # Validação sintática, sem abrir arquivo.
+        except ErroOAuth as erro:
+            print(erro.codigo)
+            return 2
+    return executar(caminho_config=args.config)
+
+
 if __name__ == "__main__":
-    raise SystemExit(executar())
+    raise SystemExit(main())

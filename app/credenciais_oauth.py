@@ -35,6 +35,17 @@ class ErroOAuth(Exception):
         super().__init__(codigo)
 
 
+class ErroPersistenciaIncertaOAuth(ErroOAuth):
+    """A alteração local ocorreu; sua durabilidade não foi confirmada.
+
+    Não implica rollback, ausência de gravação ou permissão para repetir POST.
+    """
+    alteracao_local_realizada = True
+
+    def __init__(self):
+        super().__init__("durabilidade_persistencia_oauth_nao_confirmada")
+
+
 def digest(dados):
     return hashlib.sha256(dados if isinstance(dados, bytes) else dados.encode("utf-8")).hexdigest()
 
@@ -91,6 +102,28 @@ def verificar_regular(caminho):
         raise ErroOAuth("armazenamento_inseguro")
 
 
+def _sincronizar_diretorio(caminho):
+    """POSIX: tornar durável a entrada alterada, além dos bytes do arquivo.
+
+    Windows mantém o mecanismo existente; fsync de diretório via os.open não
+    é portável nesse sistema. Nunca ignorar EINVAL/EIO no ramo POSIX.
+    """
+    if os.name == "nt": return
+    fd = os.open(os.path.dirname(os.fspath(caminho)),
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _confirmar_durabilidade(caminho):
+    try:
+        _sincronizar_diretorio(caminho)
+    except (Exception, KeyboardInterrupt):
+        raise ErroPersistenciaIncertaOAuth() from None
+
+
 def substituir_atomico(caminho, dados, *, esperado=None):
     caminho = caminho_absoluto(caminho)
     fd, temporario = tempfile.mkstemp(prefix=".tmp_oauth_", dir=caminho.parent)
@@ -107,6 +140,7 @@ def substituir_atomico(caminho, dados, *, esperado=None):
         elif os.path.lexists(caminho):
             verificar_regular(caminho)
         os.replace(temporario, caminho)
+        _confirmar_durabilidade(caminho)
     finally:
         if fd is not None: os.close(fd)
         if os.path.exists(temporario): os.unlink(temporario)
@@ -345,7 +379,8 @@ def sincronizar_ambiente(valores):
     os.environ.update({k: valores[k] for k in CHAVES if valores.get(k) is not None})
 
 
-def trocar_bloqueado(arquivo, snapshot, estado, dados, *, tipo, transporte, agora, fim):
+def trocar_bloqueado(arquivo, snapshot, estado, dados, *, tipo, transporte, agora, fim,
+                    sincronizar=True):
     referencia = digest(dados["refresh_token"] if tipo == "refresh" else dados["code"])
     lista = "refresh_utilizados" if tipo == "refresh" else "codigos_utilizados"
     if referencia in estado[lista]:
@@ -356,6 +391,9 @@ def trocar_bloqueado(arquivo, snapshot, estado, dados, *, tipo, transporte, agor
     estado["estado"] = "pendente"
     try:
         arquivo.salvar_estado(estado)  # Sem segredos; anterior continua intacto.
+    except ErroPersistenciaIncertaOAuth:
+        # A reserva pode estar visível/durável; só a ausência de POST é certa.
+        raise ErroOAuth("durabilidade_pre_http_nao_confirmada") from None
     except Exception:
         raise ErroOAuth("falha_persistencia_antes_http") from None
     try:
@@ -377,11 +415,13 @@ def trocar_bloqueado(arquivo, snapshot, estado, dados, *, tipo, transporte, agor
             estado["refresh_atual"], estado["estado"] = digest(tokens[1]), "concluido"
             arquivo.salvar_estado(estado)
             arquivo.recuperacao.unlink()
+            _confirmar_durabilidade(arquivo.recuperacao)
         except ErroOAuth:
             raise
         except Exception:
             raise ErroOAuth("falha_persistencia_reconciliacao_obrigatoria") from None
-        sincronizar_ambiente(dict(zip(CHAVES, (tokens[0], tokens[1], str(tokens[2])))))
+        if sincronizar:
+            sincronizar_ambiente(dict(zip(CHAVES, (tokens[0], tokens[1], str(tokens[2])))))
         return True, "renovacao_confirmada" if tipo == "refresh" else "autorizacao_confirmada"
     except ErroOAuth as erro:
         if erro.codigo == "timeout_antes_http":

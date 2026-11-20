@@ -33,6 +33,26 @@ desconhecido continuam bloqueadas. Isso vale também para a abertura por `status
 ou `oportunidades`; bases v1/v2 ainda exigem essa atualização local. Nesta rodada
 a atualização foi executada exclusivamente em bancos temporários de teste.
 
+A configuração persistida é analisada por `carregar_json_publico` e
+`validar_categorias` mesmo quando o chamador não fornece categorias. JSON
+inválido, estrutura diferente das oito áreas, IDs malformados ou repetidos
+bloqueiam com `configuracao_persistida_radar_invalida`.
+
+O pacote pendente aceita os envelopes históricos `{"ofertas": [...]}` e
+`{"ofertas": [...], "ordem_revisao": [...]}`, com até três ofertas. Reutiliza
+identidade, preço, horário com timezone e o modelo de revisão **em memória**
+para validar ordem e conflitos. Não abre banco de revisão. Capturas antigas não
+são rejeitadas por frescor nesta validação de armazenamento; isso não as torna
+aptas a publicar. Estruturas desconhecidas ou dados inválidos bloqueiam com
+`pacote_pendente_radar_invalido`; fase PENDENTE_IMPORTACAO sem pacote bloqueia com
+`pacote_pendente_radar_ausente`. Não há normalização gravada ou reparo automático.
+
+As duas verificações ocorrem antes do DDL/preenchimento de v1/v2 e novamente na
+validação final, dentro da transação, também para v3. Uma rejeição preserva a
+versão, o esquema e todos os registros anteriores. O procedimento de backup está
+em [backup_radar_verificavel.md](backup_radar_verificavel.md); foi apenas preparado,
+não executado no armazenamento real.
+
 São persistidos o mapa público de categorias, o cursor, a próxima execução,
 falhas, bloqueios, capturas e uma importação local pendente. O resultado remoto
 é reduzido aos campos públicos de oferta; não armazena token, headers, corpo
@@ -318,19 +338,30 @@ relógio sincronizado e uma instância. Não colocar esta base em compartilhamen
 de rede nem copiar bases abertas para ativar múltiplos publicadores.
 
 O núcleo `executar_se_devido` aceita coletor injetado. `criar_coletor` aceita
-`provedor_token(permitir_renovacao=False)`. Esse contrato permite futura execução
-sem prompt, com provedor privado explicitamente homologado. O valor padrão não
-autoriza renovar. A CLI atual usa token temporário, não é um serviço systemd
-pronto para iniciar sem terminal e não renova sozinha.
+`provedor_token(permitir_renovacao=False)`. O modo manual com prompt mascarado
+continua disponível, sem leitura de configuração OAuth.
 
-A implementação OAuth existente em `credenciais_oauth.py` já tem lock, validação
-de expiração, journal de tentativas e persistência atômica. Uma integração futura
-deverá usar esses mecanismos, caminho privado explícito e autorização própria;
-não chamar o wrapper que procura `.env` implicitamente. Deve retornar o Access
-Token somente após confirmação de validade/persistência. Journal pendente/incerto,
-refresh recusado ou resultado remoto incerto devem bloquear o provedor, nunca
-gerar repetição automática. Essa ligação **não foi ativada nem testada com dados
-reais**. Nenhum segredo será salvo na configuração pública do radar.
+O provedor privado `tokens_radar.ProvedorTokenRadar` usa diretamente o lock,
+journal, validação de rotação e persistência atômica de `credenciais_oauth.py`.
+A CLI exige `--oauth-config` absoluto e explícito, sem procurar `.env`. Renovação
+preventiva depende de `--autorizar-renovacao-oauth`; execução sem terminal exige
+também `--autorizar-radar-sem-publicacao`. Todos permanecem desabilitados por
+padrão. Nenhum token é exportado ao ambiente pelo provedor ou passado em argv.
+O worker continua recebendo apenas o Access Token por pipe anônimo, em ambiente
+filtrado. Procedimento e limites em [radar_oauth_privado.md](radar_oauth_privado.md).
+
+Os novos bloqueios conhecidos são persistidos como `http_401`, `http_403` ou
+`http_429`, sem alteração do esquema v3. `status.http_status` reflete somente
+esses códigos. O código anterior agrupava negativas em `acesso_negado`, sem
+guardar o status exato. Registros legados assim permanecem válidos e bloqueados,
+com `http_status=null`; não é possível inferir o código da negativa anterior.
+Se falhar a gravação explicativa da negativa, a intenção EM_COLETA já confirmada
+continua impedindo outra chamada; o código exato pode não estar persistido.
+Renovação não serve para resolver esse estado nem recuperar permissões negadas.
+
+A integração foi testada somente com credenciais fictícias e HTTP simulado;
+**não foi ativada nem homologada com dados reais**. Não há instalação de serviço
+systemd e nenhum segredo é salvo na configuração pública do radar.
 
 Não foi instalado cron, systemd ou tarefa Windows. Primeiro homologar uma execução,
 depois reinício, rede, limites, IDs e permissão; só então autorizar agendamento e,
