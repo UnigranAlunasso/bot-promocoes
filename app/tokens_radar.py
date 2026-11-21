@@ -44,6 +44,18 @@ class ProvedorTokenRadar:
             raise ErroOAuth("token_radar_formato_invalido")
         return token
 
+    def _ler_geracao_confirmada(self):
+        snapshot = self._arquivo.ler()
+        estado = self._arquivo.ler_estado()
+        conferir_estado(self._arquivo, snapshot, estado)
+        # A leitura inicial sem journal existe para o provisionamento supervisionado.
+        # O radar só consome uma geração confirmada, ainda não usada na rotação.
+        if (estado["estado"] != "concluido"
+                or estado["refresh_atual"] in estado["refresh_utilizados"]
+                or not token_valido(snapshot.valores.get(CHAVES[1]))):
+            raise ErroOAuth("estado_oauth_radar_nao_confirmado")
+        return snapshot, estado
+
     def __call__(self, *, permitir_renovacao=False):
         if type(permitir_renovacao) is not bool:
             raise ErroOAuth("configuracao_provedor_radar_invalida")
@@ -51,22 +63,18 @@ class ProvedorTokenRadar:
             fim = time.monotonic() + self._limite
             with self._arquivo.bloquear(self._espera):
                 # Reler depois do lock: outra instância pode já ter renovado.
-                snapshot, estado = self._arquivo.ler(), self._arquivo.ler_estado()
-                conferir_estado(self._arquivo, snapshot, estado)
+                snapshot, estado = self._ler_geracao_confirmada()
                 restante = self._validade(snapshot)
                 if restante <= self._margem:
                     if not (self._autorizada and permitir_renovacao):
                         raise ErroOAuth("renovacao_radar_nao_autorizada")
                     validar_cliente(snapshot)
-                    refresh = snapshot.valores.get(CHAVES[1])
-                    if not token_valido(refresh): raise ErroOAuth("configuracao_oauth_invalida")
                     dados = dict(grant_type="refresh_token", client_id=snapshot.valores[PREFIXO+"CLIENT_ID"],
-                        client_secret=snapshot.valores[PREFIXO+"CLIENT_SECRET"], refresh_token=refresh)
+                        client_secret=snapshot.valores[PREFIXO+"CLIENT_SECRET"], refresh_token=snapshot.valores[CHAVES[1]])
                     trocar_bloqueado(self._arquivo,snapshot,estado,dados,tipo="refresh",
                         transporte=self._transporte,agora=self._agora,fim=fim,sincronizar=False)
                     # Retornar só após reler configuração e journal confirmados.
-                    snapshot, estado = self._arquivo.ler(), self._arquivo.ler_estado()
-                    conferir_estado(self._arquivo,snapshot,estado)
+                    snapshot, _ = self._ler_geracao_confirmada()
                     if self._validade(snapshot) <= self._margem:
                         raise ErroOAuth("validade_token_radar_insuficiente")
                 return self._token(snapshot)

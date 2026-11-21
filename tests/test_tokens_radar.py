@@ -18,11 +18,23 @@ import test_oauth_seguranca as oauth_fixtures
 import test_radar_autonomo as radar_fixtures
 
 
+def journal_confirmado_ficticio(cofre, config):
+    arquivo = cofre.ArmazenamentoOAuth(config)
+    with arquivo.bloquear():
+        snapshot = arquivo.ler()
+        estado = arquivo.ler_estado()
+        estado.update(estado="concluido", refresh_atual=cofre.digest(snapshot.valores[cofre.CHAVES[1]]),
+                      codigos_utilizados=[cofre.digest("codigo-anterior-ficticio")])
+        arquivo.salvar_estado(estado)
+    return arquivo
+
+
 class TokensRadarTest(unittest.TestCase):
     def setUp(self):
         self.f = oauth_fixtures.OAuthSegurancaTest()
         self.f.setUp()  # Instala barreiras antes de importar aplicação ou ler fixtures.
         self.addCleanup(self.f.doCleanups)
+        self.arquivo = journal_confirmado_ficticio(self.f.cofre, self.f.config)
 
     def provedor(self, **kw):
         m = importlib.import_module("tokens_radar")
@@ -86,6 +98,93 @@ class TokensRadarTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception,"reconciliacao_obrigatoria"): self.provedor()()
         self.assertFalse(self.f.chamadas)
 
+    def test_journal_ausente_bloqueia_provedor_novo_sem_recriar_estado(self):
+        self.arquivo.journal.unlink()
+        for segundos in (3600, 120, -1):
+            config = self.f.conteudo(expira=self.f.agora + segundos)
+            self.f.config.write_bytes(config)
+            for reinicio in range(2):
+                with self.subTest(segundos=segundos, reinicio=reinicio):
+                    p = self.provedor(renovacao_automatica_autorizada=True)
+                    with self.assertRaisesRegex(self.f.cofre.ErroOAuth, "^estado_oauth_radar_nao_confirmado$"):
+                        p(permitir_renovacao=True)
+                    self.assertFalse(self.arquivo.journal.exists())
+                    self.assertFalse(self.arquivo.recuperacao.exists())
+                    self.assertEqual(self.f.config.read_bytes(), config)
+                    self.assertFalse(self.f.chamadas)
+
+    def test_journal_inconsistente_bloqueia_uso_e_rotacao_sem_reparar(self):
+        original = self.f.estado()
+        casos = [
+            (b"JSON-invalido-ficticio", "estado_local_invalido"),
+            (dict(original, refresh_atual=None), "estado_local_invalido"),
+            (dict(original, estado="pronto"), "estado_oauth_radar_nao_confirmado"),
+            (dict(original, estado="codigo_rejeitado"), "estado_oauth_radar_nao_confirmado"),
+            (dict(original, estado="pendente"), "reconciliacao_obrigatoria"),
+            (dict(original, estado="incerto"), "reconciliacao_obrigatoria"),
+            (dict(original, refresh_atual=self.f.cofre.digest("outro-ficticio")), "estado_local_desatualizado"),
+            (dict(original, refresh_utilizados=[original["refresh_atual"]]), "estado_oauth_radar_nao_confirmado"),
+        ]
+        for estado, motivo in casos:
+            journal = estado if isinstance(estado, bytes) else json.dumps(estado).encode()
+            self.arquivo.journal.write_bytes(journal)
+            for segundos in (3600, 0):
+                with self.subTest(motivo=motivo, segundos=segundos):
+                    config = self.f.conteudo(expira=self.f.agora + segundos)
+                    self.f.config.write_bytes(config)
+                    with self.assertRaisesRegex(self.f.cofre.ErroOAuth, "^" + motivo + "$"):
+                        self.provedor(renovacao_automatica_autorizada=True)(permitir_renovacao=True)
+                    self.assertEqual(self.arquivo.journal.read_bytes(), journal)
+                    self.assertEqual(self.f.config.read_bytes(), config)
+                    self.assertFalse(self.arquivo.recuperacao.exists())
+                    self.assertFalse(self.f.chamadas)
+
+    def test_candidato_com_journal_concluido_bloqueia_uso_e_renovacao(self):
+        journal = self.arquivo.journal.read_bytes()
+        self.arquivo.recuperacao.write_bytes(b"candidato-ficticio")
+        for segundos in (3600, 0):
+            with self.subTest(segundos=segundos):
+                self.f.config.write_bytes(self.f.conteudo(expira=self.f.agora + segundos))
+                with self.assertRaisesRegex(self.f.cofre.ErroOAuth, "^reconciliacao_obrigatoria$"):
+                    self.provedor(renovacao_automatica_autorizada=True)(permitir_renovacao=True)
+                self.assertEqual(self.arquivo.recuperacao.read_bytes(), b"candidato-ficticio")
+                self.assertEqual(self.arquivo.journal.read_bytes(), journal)
+                self.assertFalse(self.f.chamadas)
+
+    def test_refresh_malformado_bloqueia_mesmo_com_digest_correspondente(self):
+        self.f.config.write_bytes(self.f.conteudo(expira=self.f.agora + 3600, refresh="ruim"))
+        journal_confirmado_ficticio(self.f.cofre, self.f.config)
+        with self.assertRaisesRegex(self.f.cofre.ErroOAuth, "^estado_oauth_radar_nao_confirmado$"):
+            self.provedor()()
+        self.assertFalse(self.f.chamadas)
+
+    def test_geracoes_da_primeira_autorizacao_e_da_renovacao_supervisionada(self):
+        self.arquivo.journal.unlink()
+        self.assertEqual(self.f.trocar.trocar_token(
+            "https://mock.invalid/callback?code=codigo-ficticio&state=state-ficticio",
+            "v" * 64, "state-ficticio", caminho_config=self.f.config,
+            transporte=self.f.transporte, agora=lambda: self.f.agora), (True, "autorizacao_confirmada"))
+        self.assertEqual(self.provedor()(), oauth_fixtures.ACCESS)
+        self.f.agora += 3601
+        self.f.dados.update(access_token="segundo-access-ficticio", refresh_token="segundo-refresh-ficticio")
+        self.assertEqual(self.f.renovar_token(), (True, "renovacao_confirmada"))
+        self.assertEqual(self.provedor()(), "segundo-access-ficticio")
+        self.assertEqual([r.method for r in self.f.chamadas], ["POST", "POST"])
+
+    def test_rele_journal_apos_rotacao_antes_de_entregar_token(self):
+        modulo = importlib.import_module("tokens_radar")
+        trocar = modulo.trocar_bloqueado
+        def simular_perda(*args, **kwargs):
+            resultado = trocar(*args, **kwargs)
+            self.arquivo.journal.unlink()
+            return resultado
+        with patch.object(modulo, "trocar_bloqueado", side_effect=simular_perda):
+            with self.assertRaisesRegex(self.f.cofre.ErroOAuth, "^estado_oauth_radar_nao_confirmado$"):
+                self.provedor(renovacao_automatica_autorizada=True)(permitir_renovacao=True)
+        with self.assertRaisesRegex(self.f.cofre.ErroOAuth, "^estado_oauth_radar_nao_confirmado$"):
+            self.provedor(renovacao_automatica_autorizada=True)(permitir_renovacao=True)
+        self.assertEqual([r.method for r in self.f.chamadas], ["POST"])
+
     def test_falha_persistencia_nao_libera_token_nem_repete_post(self):
         substituir = self.f.cofre.substituir_atomico
         def falhar(caminho,dados,**kw):
@@ -144,6 +243,7 @@ class TokensRadarTest(unittest.TestCase):
         for codigo in (401,403,429):
             self.f.config=self.f.raiz/f"oauth-{codigo}.fixture"
             self.f.config.write_bytes(self.f.anterior)
+            journal_confirmado_ficticio(self.f.cofre, self.f.config)
             self.f.chamadas.clear()
             self.f.status=codigo
             self.f.dados={"error":"corpo-ficticio-nao-permitido"}
@@ -262,6 +362,7 @@ class IntegracaoTokensRadarTest(unittest.TestCase):
             "MERCADO_LIVRE_REFRESH_TOKEN=refresh-antigo-ficticio\n"
             "MERCADO_LIVRE_CLIENT_ID=cliente-ficticio\nMERCADO_LIVRE_CLIENT_SECRET=segredo-ficticio\n"
             "MERCADO_LIVRE_TOKEN_EXPIRA_EM=1\n",encoding='utf-8')
+        journal_confirmado_ficticio(cofre, config)
         chamadas=[]
         def responder(pedido):
             chamadas.append(pedido.method)
@@ -308,6 +409,37 @@ class IntegracaoTokensRadarTest(unittest.TestCase):
                 self.assertEqual(h.executar_se_devido(fila=self.f.fila,coletar=self.m.criar_coletor(provedor),
                     habilitado=True,agora=100000)['estado'],'BLOQUEADO')
         provedor.assert_called_once()
+
+    def test_perda_do_journal_bloqueia_agenda_sem_post_ou_worker_apos_reinicio(self):
+        modulo = importlib.import_module("tokens_radar")
+        cofre = importlib.import_module("credenciais_oauth")
+        supervisor = importlib.import_module("homologar_coleta")
+        for validade in (3600, 120, -1):
+            with self.subTest(validade=validade):
+                pasta = self.f.f.f.raiz / str(validade)
+                pasta.mkdir()
+                self.f.dir = pasta / "radar_autonomo"
+                config = pasta / "credenciais.fixture"
+                config.write_text("MERCADO_LIVRE_ACCESS_TOKEN=access-ficticio\n"
+                                  "MERCADO_LIVRE_REFRESH_TOKEN=refresh-ficticio\n"
+                                  "MERCADO_LIVRE_CLIENT_ID=cliente-ficticio\n"
+                                  "MERCADO_LIVRE_CLIENT_SECRET=segredo-ficticio\n"
+                                  f"MERCADO_LIVRE_TOKEN_EXPIRA_EM={10000 + validade}\n", encoding="utf-8")
+                arquivo = journal_confirmado_ficticio(cofre, config)
+                arquivo.journal.unlink()
+                http = Mock(side_effect=AssertionError("POST inesperado"))
+                with patch.object(supervisor, "_supervisionar") as worker:
+                    for instante in (10000, 20000):
+                        provedor = modulo.ProvedorTokenRadar(config, renovacao_automatica_autorizada=True,
+                            agora=lambda: 10000, transporte=httpx.MockTransport(http))
+                        with self.f.abrir() as h:
+                            r = h.executar_se_devido(fila=self.f.fila, habilitado=True, agora=instante,
+                                coletar=self.m.criar_coletor(provedor, renovacao_autorizada=True))
+                            self.assertEqual((r["estado"], r["codigo"]), ("BLOQUEADO", "oauth_nao_confirmado"))
+                            self.assertTrue(h.status()["intencao_pendente"])
+                    worker.assert_not_called()
+                    http.assert_not_called()
+                self.assertFalse(arquivo.journal.exists())
 
     def test_modo_manual_preservado_sem_importar_cofre(self):
         with self.f.abrir(): pass
