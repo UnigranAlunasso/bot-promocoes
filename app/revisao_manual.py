@@ -66,22 +66,27 @@ class FilaRevisao:
         self._registros = {}
 
     def adicionar(self, oferta):
+        id, _ = self._adicionar(oferta)
+        return id
+
+    def _adicionar(self, oferta):
         dados = _oferta(oferta)
         for id, registro in self._registros.items():
             if _chave(registro["oferta"]) != _chave(dados):
                 continue
             anterior, atual = _instante(registro["oferta"]["observado_em"]), _instante(dados["observado_em"])
             if anterior and (not atual or atual < anterior):
-                return id  # Replay antigo não substitui uma observação mais recente.
+                return id, "deduplicadas"  # Replay antigo não substitui captura recente.
             if anterior and anterior == atual and registro["oferta"] != dados:
                 raise ValueError("observacao_conflitante")
+            versao = registro["versao"]
             self.atualizar(id, oferta)
-            return id
+            return id, "atualizadas" if registro["versao"] != versao else "deduplicadas"
         id = max(self._registros, default=0) + 1
         self._registros[id] = dict(oferta=dados, estado=PENDENTE, versao=1, decisoes=[], afiliado=None)
-        return id
+        return id, "criadas"
 
-    def adicionar_coleta(self, resultado):
+    def adicionar_coleta(self, resultado, *, com_contagem=False):
         """Adaptador do resultado existente; não executa o coletor nem verifica dados."""
         if (not isinstance(resultado, dict) or not isinstance(resultado.get("ofertas"), list)
                 or len(resultado["ofertas"]) > 1000):
@@ -91,7 +96,15 @@ class FilaRevisao:
         if (not isinstance(ordem, list) or len(ordem) != len(ofertas)
                 or any(type(i) is not int for i in ordem) or sorted(ordem) != list(range(len(ofertas)))):
             raise ValueError("ordem_revisao_invalida")
-        return [self.adicionar(ofertas[i]) for i in ordem]
+        if not com_contagem:
+            return [self.adicionar(ofertas[i]) for i in ordem]
+        fichas = dict(criadas=0, atualizadas=0, deduplicadas=0)
+        ids = []
+        for indice in ordem:
+            id, operacao = self._adicionar(ofertas[indice])
+            fichas[operacao] += 1
+            ids.append(id)
+        return dict(ids=ids, fichas=fichas)
 
     def listar(self, estado=None):
         if estado is not None and estado not in set(ESTADOS.values()):
@@ -251,8 +264,8 @@ class FilaRevisaoPersistente(FilaRevisao):
     def adicionar(self, oferta):
         return self._operar("adicionar", oferta, escrever=True)
 
-    def adicionar_coleta(self, resultado):
-        return self._operar("adicionar_coleta", resultado, escrever=True)
+    def adicionar_coleta(self, resultado, *, com_contagem=False):
+        return self._operar("adicionar_coleta", resultado, com_contagem=com_contagem, escrever=True)
 
     def ficha(self, id):
         return self._operar("ficha", id)

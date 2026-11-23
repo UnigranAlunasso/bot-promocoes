@@ -60,6 +60,120 @@ HTTP, URL OAuth ou exceções livres. A conexão do armazenamento é própria e 
 ao sair do contexto. Escritas críticas usam transação SQLite; exclusão de ciclos
 usa lock do SO (`msvcrt` no Windows, `flock` no Linux), liberado ao encerrar processo.
 
+## Esquema v4 e telemetria por ciclo (etapas 3B e 3C)
+
+A inicialização continua criando v3. A abertura comum de v1/v2 mantém o caminho
+existente até v3. Somente o subcomando `migrar-v4` promove uma base v3 existente.
+O exemplo abaixo se aplica a uma **fixture SQLite sintética** já inicializada.
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B app\radar_autonomo.py migrar-v4 --diretorio C:\TEMP\ensaio\radar_autonomo
+.\.venv\Scripts\python.exe -X utf8 -B app\radar_autonomo.py status --diretorio C:\TEMP\ensaio\radar_autonomo
+```
+
+O comando verifica o marcador, a identidade do arquivo, o `application_id`, o
+esquema e os metadados antes da DDL. Usa o mesmo lock da agenda e uma transação
+`BEGIN IMMEDIATE`. A inclusão das tabelas e da coluna, o `user_version=4` e a
+validação final pertencem a essa transação. O sucesso imprime
+`ESQUEMA_V4_VALIDADO`. Sobre v4 íntegro, a mesma ação apenas valida.
+
+| Estrutura | Contrato |
+|---|---|
+| `ciclos_http` | ID local positivo. `INDISPONIVEL` exige total NULL, `COMPLETA` aceita 0 a 12, `PARCIAL` aceita 1 a 12. |
+| `eventos_http` | Chave primária (ciclo, sequência de 1 a 12), GET, família e resultado da lista fechada v1, status e duração em ms quando conhecidos. |
+| `ciclos_observacoes` | Chave primária (ciclo, observação). A mesma captura pode ser referenciada por ciclos diferentes. |
+| `agenda.ciclo_atual_id` | Referência opcional ao ciclo. A migração deixa NULL e cria as três tabelas vazias. |
+
+As conexões do radar ativam chaves estrangeiras. Na abertura de v4, a validação
+confere a DDL exata, `integrity_check`, `foreign_key_check`, a contagem por ciclo,
+a sequência contígua e a presença de tentativa inconclusiva em ciclos parciais.
+O `status` informa `user_version=4` após validação. As consultas de histórico
+continuam disponíveis. Em v4, a abertura comum entrega uma conexão em
+`query_only`. A CLI pede acesso operacional explicitamente em `executar`
+e `desbloquear`. O v3 mantém o protocolo anterior e não grava eventos HTTP.
+
+### Reserva e conclusão em v4
+
+1. Sob o lock da agenda, o pai insere uma linha em `ciclos_http`. O SQLite
+   atribui a chave primária inteira local. O pai grava esse ID na agenda,
+   avança o cursor e reserva `EM_COLETA` na mesma transação. Uma agenda
+   desabilitada, bloqueada ou ainda não vencida não reserva ciclo.
+2. Após o commit, o pai pode consultar o provedor OAuth e iniciar o supervisor.
+   O worker recebe apenas um campo adicional, `ciclo_id`, no pipe autenticado
+   pelo nonce. A resposta v1 deve devolver exatamente esse inteiro. As
+   execuções sem reserva continuam a usar `ciclo_id=null`. Permanecem os
+   limites de 12 GETs, 60 segundos e 65.536 bytes UTF-8 para o resumo.
+3. O pai valida a identidade, sequência, contagem, famílias, status e resultados
+   e grava somente os campos da tabela. URLs, valores de autenticação, dados de
+   vendedores e texto livre ficam fora da telemetria. O último status conhecido
+   de um GET que falhou durante a leitura do corpo pertence ao próprio evento.
+4. Uma única transação confirma a telemetria, a decisão da agenda e, quando há
+   ofertas aproveitáveis, as observações, seus vínculos e o pacote de revisão.
+   A deduplicação conserva uma única captura mesmo quando ela está vinculada a
+   dois ciclos. A fila de revisão tem seu próprio commit. Só após a importação
+   confirmada o pai limpa o pacote. A recuperação repete apenas a operação local
+   idempotente e conserva um bloqueio de acesso já registrado.
+
+| Evidência recebida | Registro e decisão |
+|---|---|
+| Todas as tentativas contabilizadas | `COMPLETA`. Pode incluir um GET com erro HTTP ou de leitura. O estado operacional depende do resultado da coleta. |
+| Recusa do provedor antes de iniciar o worker | `COMPLETA`, zero GETs do coletor, bloqueio OAuth. |
+| Eventos válidos com tentativa inconclusiva | `PARCIAL`. O total conta as tentativas identificadas no envelope v1. A coleta fica bloqueada. |
+| Intenção sem retorno, processo interrompido, resumo inválido ou de outro ciclo | `INDISPONIVEL`, total `NULL`. Nenhum evento é inferido. Uma negativa HTTP confirmada mantém seu bloqueio. |
+| HTTP 5xx confirmado, sem ofertas e com telemetria completa | Registra o status e adia a agenda com o intervalo de falha existente. |
+
+O ID permanece na agenda enquanto houver intenção, pacote ou bloqueio deste
+ciclo. Conclusão sem bloqueio ou reconciliação explícita liberam a referência
+quando não há pacote. As linhas de telemetria e os vínculos permanecem no
+histórico. Pendências herdadas do v3 podem ter ID nulo. A migração não reconstrói
+seus eventos. Para ciclos antigos, os eventos e vínculos mostram o que foi
+observado. O esquema v4 não mantém uma cópia de cada fase anterior da agenda.
+
+Se houver erro SQLite na reserva, conclusão ou limpeza do pacote, a execução
+para. Sob o mesmo lock, o pai tenta reler o estado persistido em uma conexão
+independente `mode=ro`, com `query_only`. O diagnóstico inclui a fase, a
+existência de pacote e o último ciclo quando essa leitura funciona. Se a
+leitura falhar, o estado permanece indeterminado. Um erro perto do commit
+exige conferir esse resultado antes de retomar. Uma intenção não resolvida
+continua exigindo reconciliação explícita. A verificação não repete o worker.
+
+Antes de qualquer adoção operacional serão necessárias autorização específica,
+ausência de instâncias concorrentes e cópia consistente com restauração
+verificada conforme [o procedimento de backup](backup_radar_verificavel.md).
+Preserve o original, o manifesto e os backups existentes. Após erro perto do
+commit, interrompa a operação e confira a versão, esquema, integridade e dados
+de controle em cópia isolada. Uma versão incompatível com seus objetos, uma
+referência órfã ou uma validação incompleta exige investigação. Não repita
+a migração nem restaure automaticamente.
+
+## Contabilidade da coleta e da revisão
+
+O resumo de descoberta e revisita apresenta `contagem_coleta` com totais
+separados para produtos e ofertas. A contagem é por entrada recebida em
+resposta estruturalmente aceita. Uma entrada examinada recebeu uma decisão
+de seleção ou descarte, inclusive nos filtros anteriores às consultas
+individuais. Os campos legados `produtos_examinados` e
+`ofertas_examinadas` continuam medindo as consultas de detalhes e as ofertas
+da amostra submetidas ao filtro de catálogo, respectivamente.
+
+- `descartados` é a soma dos motivos permitidos. Cada entrada conta apenas no
+  primeiro critério que a excluiu, como identidade divergente, repetição,
+  termo incompatível, moeda ou preço.
+- `fora_da_amostra` conta entradas que sobraram quando a seleção parou ou
+  atingiu o limite. A quarta oferta compatível com a identidade de busca,
+  por exemplo, fica fora da amostra quando o teto é três.
+- `sem_decisao` conta entradas recebidas cujo exame ficou incompleto após
+  uma interrupção. Se o supervisor perdeu o resumo, a contagem fica ausente.
+- `fichas_revisao` mede as operações confirmadas na fila. Uma captura mais
+  recente pode atualizar a ficha. Repetições idênticas ou mais antigas
+  contam como deduplicação. Uma recuperação reporta as operações dessa
+  importação local. Em um ciclo novo, `fora_da_revisao_por_diversificacao`
+  mede as ofertas válidas mantidas no histórico que não entraram no pacote.
+
+Os contadores ficam no resumo e não exigem migração. Seleção indica adequação
+ao fluxo de descoberta. As regras vigentes de validação comercial e
+publicação continuam a reger a elegibilidade.
+
 ## Configurar os oito IDs oficiais
 
 Não foram lidos IDs de configuração operacional, nem inventados IDs de categorias.
@@ -124,6 +238,15 @@ essa consulta local **não** significa um GET de API a cada 30 segundos. O token
 fica somente em memória, não é renovado por esse comando e nunca vai em argv ou
 ambiente do worker. O perfil consulta vendedores públicos e preserva reputações
 desconhecidas como desconhecidas; erros de acesso não acionam alternativas.
+
+### Códigos de saída de `executar`
+
+- `0` com `COLETADO` indica ciclo concluído e importação confirmada.
+- `0` com `AGUARDANDO`, `DESABILITADO` ou `IMPORTACAO_RECUPERADA` indica
+  que nenhuma coleta foi iniciada nessa execução da agenda.
+- `2` indica bloqueio, adiamento, coleta parcial, erro ou resultado não confirmado.
+  O comando encerra ao receber esse resultado. Consulte o diagnóstico antes
+  de decidir como retomar.
 
 ## Recuperação e negativas de acesso
 

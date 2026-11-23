@@ -171,11 +171,12 @@ class EvidenciasPublicasTest(unittest.TestCase):
 
     def test_supervisor_encaminha_flag_publica_sem_token_em_argv_ou_ambiente(self):
         entrada = importlib.import_module("homologar_coleta")
+        saida = json.dumps(self.executar())
         comandos = []
         class Processo:
             returncode = 0
             def communicate(self, pacote=None, timeout=None):
-                return json.dumps(dict(perfil="homologacao_coleta", sucesso=True)), ""
+                return saida, ""
         def iniciar(comando, **kw):
             comandos.append(comando)
             self.assertNotIn(fixtures.fixtures.TOKEN, repr(comando) + repr(kw["env"]))

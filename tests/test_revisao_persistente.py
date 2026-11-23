@@ -34,6 +34,16 @@ class RevisaoPersistenteTest(unittest.TestCase):
     def abrir(self):
         return self.m.FilaRevisaoPersistente(self.diretorio)
 
+    def test_contagem_transacional_de_fichas_apos_reabertura(self):
+        primeira = self.abrir().adicionar_coleta(dict(ofertas=[self.oferta]), com_contagem=True)
+        self.assertEqual(primeira["fichas"], dict(criadas=1, atualizadas=0, deduplicadas=0))
+        mais_fresca = {**self.oferta, "observado_em": "2026-11-18T13:00:00+00:00"}
+        segunda = self.abrir().adicionar_coleta(dict(ofertas=[self.oferta, mais_fresca, self.oferta]),
+                                              com_contagem=True)
+        self.assertEqual(segunda["ids"], primeira["ids"] * 3)
+        self.assertEqual(segunda["fichas"], dict(criadas=0, atualizadas=1, deduplicadas=2))
+        self.assertEqual(len(self.abrir().listar()), 1)
+
     def aprovar(self, fila, id):
         return fila.decidir(id, "APROVAR MANUALMENTE", contexto=fila.ficha(id)["contexto"],
             confirmacao=f"APROVAR MANUALMENTE {id}", conferencias={k: True for k in self.m.CONFERENCIAS},

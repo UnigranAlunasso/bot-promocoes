@@ -21,6 +21,7 @@ def coletar_modalidade(perfil):
         produto = radar.buscar_detalhes_produto(produto_id,headers,deadline=perfil.deadline)
         if produto is None: perfil.falhar("resposta_incompativel")
         perfil.produto_selecionado = produto
+        perfil.contagem["produtos"]["selecionados"] += 1
         perfil.busca.update(fonte="acompanhamento_catalogo",conclusao="revisita")
         ofertas = radar.buscar_ofertas(produto_id,headers,deadline=perfil.deadline)
         if not ofertas: perfil.busca["conclusao"] = "anuncio_acompanhado_ausente"

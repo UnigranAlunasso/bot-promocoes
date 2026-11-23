@@ -83,15 +83,33 @@ def priorizar_candidatos(termo, ofertas, *, evidencias_por_item=None, lojas_ofic
         o["priorizacao"]["loja_oficial_informada"] is True), reverse=True)
 
 
-def filtrar_ofertas_catalogo(ofertas):
+def motivo_descarte_oferta_catalogo(oferta):
+    if not isinstance(oferta, dict):
+        return "formato_invalido"
+    item, vendedor = oferta.get("item_id"), oferta.get("seller_id")
+    if not isinstance(item, str) or not re.fullmatch(r"MLB\d+", item) or type(vendedor) is not int or vendedor <= 0:
+        return "identidade_invalida"
+    if oferta.get("currency_id") != "BRL":
+        return "moeda_incompativel"
+    if not preco_catalogo_valido(oferta.get("price")):
+        return "preco_invalido"
+    if oferta.get("original_price") is not None and not preco_catalogo_valido(oferta["original_price"]):
+        return "preco_original_invalido"
+    return None
+
+
+def filtrar_ofertas_catalogo(ofertas, *, descartes=None):
     """Perfil mínimo de /products/{id}/items; não comprova disponibilidade."""
     if not isinstance(ofertas, list):
         return []
-    return [o for o in ofertas if isinstance(o, dict)
-            and isinstance(o.get("item_id"), str) and re.fullmatch(r"MLB\d+", o["item_id"])
-            and type(o.get("seller_id")) is int and o["seller_id"] > 0
-            and o.get("currency_id") == "BRL" and preco_catalogo_valido(o.get("price"))
-            and (o.get("original_price") is None or preco_catalogo_valido(o["original_price"]))]
+    validas = []
+    for oferta in ofertas:
+        motivo = motivo_descarte_oferta_catalogo(oferta)
+        if motivo is None:
+            validas.append(oferta)
+        elif descartes is not None:
+            descartes[motivo] += 1
+    return validas
 
 
 MOTIVO_VARIACAO_AMBIGUA = "Variação ausente ou ambígua: seleção exata não demonstrada; revisão manual necessária."

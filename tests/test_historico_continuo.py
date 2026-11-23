@@ -46,8 +46,8 @@ class HistoricoContinuoTest(unittest.TestCase):
         with self.f.abrir() as h:
             h._salvar_pendente(self.b.pacote([self.b.oferta()]),self.b.t0.timestamp())
             importar=self.fila.adicionar_coleta
-            def falhar(pacote):
-                importar(pacote)
+            def falhar(pacote, **opcoes):
+                importar(pacote, **opcoes)
                 raise sqlite3.OperationalError("FICTICIO: confirmação local perdida")
             with patch.object(self.fila,"adicionar_coleta",side_effect=falhar),self.assertRaises(sqlite3.OperationalError):
                 h._importar_pendente(self.fila)
@@ -386,6 +386,10 @@ class TransporteRevisitasTest(unittest.TestCase):
         self.assertEqual([o["item_id"] for o in r["ofertas"]],["MLB505"])
         self.assertEqual(r["produtos_examinados"],1)
         self.assertEqual(r["ofertas_examinadas"],1)
+        contagem = r["contagem_coleta"]["ofertas"]
+        self.assertEqual((contagem["recebidos"], contagem["examinados"], contagem["selecionados"]), (6, 6, 1))
+        self.assertEqual(contagem["motivos"]["identidade_divergente"], 5)
+        self.assertEqual(contagem["fora_da_amostra"], 0)
         self.assertEqual(r["limites"]["requisicoes"],12)
         self.assertEqual(r["limites"]["segundos"],60)
         self.assertFalse(r["persistencia"])

@@ -18,6 +18,11 @@ import sys
 import time
 import warnings
 
+from contagem_coleta import validar_contagem
+from telemetria_http import ciclo_valido, telemetria_indisponivel, validar_telemetria
+
+_MAX_JSON_WORKER_BYTES = 65536
+
 
 def executar_homologacao(termo, token, *, max_produtos=1, max_ofertas=3,
                          transporte=None, relogio=None, verificar_evidencias=False, evidencias_publicas=False,
@@ -59,7 +64,7 @@ def executar_homologacao(termo, token, *, max_produtos=1, max_ofertas=3,
 def _falha(motivo, *, etapa="supervisao_worker", duracao=None):
     return dict(perfil="homologacao_coleta", sucesso=False, estado="interrompida",
                 motivo=motivo, etapa=etapa, http_status=None, endpoint=None, erro_provedor=None,
-                requisicoes=None, duracao_segundos=duracao, ofertas=[],
+                requisicoes=None, telemetria=telemetria_indisponivel(), duracao_segundos=duracao, ofertas=[],
                 persistencia=False, publicacao=False, ia=False, carryover=False)
 
 
@@ -75,10 +80,21 @@ def _encerrar_worker(processo):
         return False
 
 
+def _pares_sem_duplicatas(pares):
+    campos = dict(pares)
+    if len(campos) != len(pares):
+        raise ValueError()
+    return campos
+
+
 def _supervisionar(args, token, *, criar_processo=None):
     inicio = time.monotonic()
+    ciclo_id = getattr(args, "ciclo_id", None)
     def falhar(motivo, etapa="comunicacao_worker"):
-        return _falha(motivo, etapa=etapa, duracao=round(max(0, time.monotonic() - inicio), 3))
+        falha = _falha(motivo, etapa=etapa, duracao=round(max(0, time.monotonic() - inicio), 3))
+        if ciclo_valido(ciclo_id):
+            falha["telemetria"] = telemetria_indisponivel(ciclo_id)
+        return falha
     # Nenhum token em argv, arquivo ou ambiente do filho. Só pipe anônimo.
     try:
         nonce = secrets.token_hex(32)
@@ -101,7 +117,12 @@ def _supervisionar(args, token, *, criar_processo=None):
         opcoes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                       text=True, encoding="utf-8", env=ambiente, shell=False)
         if os.name == "nt": opcoes["creationflags"] = subprocess.CREATE_NO_WINDOW
-        pacote = json.dumps(dict(nonce=nonce, token=token))
+        entrada = dict(nonce=nonce, token=token)
+        if ciclo_id is not None:
+            if not ciclo_valido(ciclo_id):
+                return falhar("supervisor_configuracao_falhou", "supervisao_worker")
+            entrada["ciclo_id"] = ciclo_id
+        pacote = json.dumps(entrada)
         processo = (criar_processo or subprocess.Popen)(comando, **opcoes)
     except OSError:
         return falhar("supervisor_indisponivel", "supervisao_worker")
@@ -118,18 +139,39 @@ def _supervisionar(args, token, *, criar_processo=None):
     except Exception:
         encerrado = _encerrar_worker(processo)
         return falhar("worker_comunicacao_falhou" if encerrado else "worker_encerramento_nao_confirmado")
-    if processo.returncode not in (0, 2) or not isinstance(saida, str) or len(saida) > 65536:
+    if (type(processo.returncode) is not int or processo.returncode not in (0, 2)
+            or not isinstance(saida, str) or len(saida) > _MAX_JSON_WORKER_BYTES):
         return falhar("worker_nao_confirmou_resultado")
     try:
-        resultado = json.loads(saida)
+        if len(saida.encode("utf-8")) > _MAX_JSON_WORKER_BYTES:
+            raise ValueError()
+        resultado = json.loads(saida, object_pairs_hook=_pares_sem_duplicatas)
         if not isinstance(resultado, dict) or resultado.get("perfil") != "homologacao_coleta":
             raise ValueError()
-        if token in json.dumps(resultado): raise ValueError()
-        if type(resultado.get("sucesso")) is not bool: raise ValueError()
-        if resultado["sucesso"] != (processo.returncode == 0): raise ValueError()
-        return resultado
+        sucesso = resultado.get("sucesso")
+        if type(sucesso) is not bool or sucesso != (processo.returncode == 0):
+            raise ValueError()
+        status = resultado.get("http_status")
+        telemetria = resultado.get("telemetria")
+        if ("requisicoes" in resultado and "http_status" in resultado
+                and (status is None or type(status) is int)
+                and validar_telemetria(telemetria, resultado["requisicoes"], ciclo_id=ciclo_id)):
+            eventos = telemetria["eventos"]
+            ultimo_status = eventos[-1]["http_status"] if eventos else None
+            if (status == ultimo_status and (not sucesso or (telemetria["estado"] == "COMPLETA"
+                    and all(e["resultado"] == "CORPO_PROCESSADO" for e in eventos)))
+                    and token not in json.dumps(resultado, allow_nan=False)):
+                if "contagem_coleta" in resultado and not validar_contagem(resultado["contagem_coleta"]):
+                    del resultado["contagem_coleta"]
+                return resultado
     except (ValueError, TypeError, RecursionError):
         return falhar("worker_nao_confirmou_resultado")
+    falha = falhar("worker_nao_confirmou_resultado")
+    # O diagnóstico de acesso já recebido pertence ao resultado da coleta.
+    # Aproveitar somente o status validado, sem copiar o envelope ou ofertas.
+    if not sucesso and type(status) is int and 400 <= status <= 499:
+        falha.update(http_status=status, motivo=f"http_{status}")
+    return falha
 
 
 def main(argv=None):
@@ -172,7 +214,8 @@ def main(argv=None):
         etapa_worker = "recepcao_worker"
         try:
             pacote = carregar_objeto_restrito(sys.stdin.read(16385), 16384)
-            if pacote is None or set(pacote) != {"nonce", "token"}:
+            if (pacote is None or set(pacote) not in ({"nonce", "token"}, {"nonce", "token", "ciclo_id"})
+                    or ("ciclo_id" in pacote and not ciclo_valido(pacote["ciclo_id"]))):
                 resultado = _falha("worker_pacote_invalido", etapa="recepcao_worker")
             elif (not isinstance(pacote["nonce"], str) or not pacote["nonce"].isascii()
                     or not hmac.compare_digest(pacote["nonce"], nonce)):
@@ -184,6 +227,8 @@ def main(argv=None):
                     verificar_evidencias=args.verificar_evidencias, evidencias_publicas=args.evidencias_publicas,
                     modalidade=args.modalidade, categoria_id=args.categoria, usar_tendencias=not args.sem_tendencias,
                     produtos_recentes=args.ignorar_produto, revisita=args.revisita)
+                if "ciclo_id" in pacote:
+                    resultado["telemetria"]["ciclo_id"] = pacote["ciclo_id"]
         except ConfiguracaoColetaInvalida as erro:
             resultado = _falha(erro.codigo, etapa=erro.etapa)
         except Exception:
@@ -226,8 +271,9 @@ def main(argv=None):
         # pacote de autenticação, prova comercial ou dados operacionais.
         try:
             from revisao_manual import FilaRevisaoPersistente
-            ids = FilaRevisaoPersistente(args.diretorio_revisao).adicionar_coleta(resultado)
-            resultado.update(persistencia_revisao=True, candidatos_revisao=len(set(ids)))
+            importacao = FilaRevisaoPersistente(args.diretorio_revisao).adicionar_coleta(resultado, com_contagem=True)
+            resultado.update(persistencia_revisao=True, candidatos_revisao=len(set(importacao["ids"])),
+                             fichas_revisao=importacao["fichas"])
         except Exception:
             resultado.update(persistencia_revisao=False, diagnostico_revisao="importacao_revisao_nao_confirmada")
     print(json.dumps(resultado, ensure_ascii=False, allow_nan=False))

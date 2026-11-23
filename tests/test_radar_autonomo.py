@@ -5,7 +5,9 @@ import contextlib
 import importlib
 import io
 import json
+import runpy
 import sqlite3
+import sys
 import unittest
 from unittest.mock import Mock, patch
 import test_revisao_persistente as fixtures
@@ -18,6 +20,7 @@ class RadarAutonomoTest(unittest.TestCase):
         self.addCleanup(self.f.doCleanups)
         self.m = importlib.import_module("radar_autonomo")
         self.dir = self.f.f.raiz/"radar_autonomo"
+        self.oauth = self.dir.parent/"oauth.ficticio"
         self.config = {a:"MLB"+str(8000+i) for i,a in enumerate(self.m.AREAS)}  # FICTÍCIOS.
         self.fila = self.f.abrir()
         self.instante = datetime.now(timezone.utc)
@@ -34,6 +37,189 @@ class RadarAutonomoTest(unittest.TestCase):
 
     def executar(self,h,**kw):
         return h.executar_se_devido(fila=self.fila, coletar=self.coletar, habilitado=True, agora=kw.pop("agora",10000), **kw)
+
+    def executar_cli(self):
+        argumentos = [self.m.__file__, "executar", "--diretorio", str(self.dir),
+            "--diretorio-revisao", str(self.f.diretorio), "--habilitar-agendamento",
+            "--oauth-config", str(self.oauth), "--autorizar-radar-sem-publicacao"]
+        saida, erros = io.StringIO(), io.StringIO()
+        with (patch.object(sys, "argv", argumentos), patch("time.time", return_value=self.instante.timestamp()),
+              contextlib.redirect_stdout(saida), contextlib.redirect_stderr(erros)):
+            with self.assertRaises(SystemExit) as fim:
+                runpy.run_path(self.m.__file__, run_name="__main__")
+        return fim.exception.code, saida.getvalue(), erros.getvalue()
+
+    def test_cli_negativa_durante_o_ciclo_retorna_erro_e_bloqueia_reinicio(self):
+        with self.abrir():
+            pass
+        resultado = dict(self.resultado, sucesso=False, http_status=403, motivo="http_403",
+            ofertas=[], ordem_revisao=[], detalhe_privado="FICTICIO_PRIVADO")
+        with patch("tokens_radar.ProvedorTokenRadar") as fabrica, patch(
+                "homologar_coleta._supervisionar", return_value=resultado) as supervisor:
+            fabrica.return_value.return_value = "token-ficticio"
+            codigo, saida, erros = self.executar_cli()
+            reinicio, saida_reinicio, _ = self.executar_cli()
+        self.assertEqual(codigo, 2)
+        self.assertEqual(reinicio, 2)
+        self.assertEqual(json.loads(saida), dict(estado="BLOQUEADO", codigo="http_403",
+            persistencia_bloqueio_confirmada=True, publicacao_autorizada=False))
+        self.assertEqual(json.loads(saida_reinicio)["codigo"], "http_403")
+        self.assertNotIn("FICTICIO_PRIVADO", saida+erros)
+        supervisor.assert_called_once()
+        fabrica.return_value.assert_called_once_with(permitir_renovacao=False)
+        with self.abrir() as h:
+            self.assertEqual(h.status()["bloqueio"], "http_403")
+            self.assertTrue(h.status()["requer_reconciliacao"])
+
+    def test_cli_coleta_normal_e_agenda_nao_vencida(self):
+        with self.abrir():
+            pass
+        with patch("tokens_radar.ProvedorTokenRadar") as fabrica, patch(
+                "homologar_coleta._supervisionar", return_value=self.resultado) as supervisor:
+            fabrica.return_value.return_value = "token-ficticio"
+            codigo, saida, _ = self.executar_cli()
+            self.assertEqual(codigo, 0)
+            self.assertEqual(json.loads(saida), dict(estado="COLETADO", area="informatica",
+                publicacao_autorizada=False, fichas_revisao=dict(criadas=1, atualizadas=0, deduplicadas=0),
+                fora_da_revisao_por_diversificacao=0))
+            with self.abrir() as h:
+                antes = h.status()
+            codigo, saida, _ = self.executar_cli()
+            self.assertEqual(codigo, 0)
+            self.assertEqual(json.loads(saida), dict(estado="AGUARDANDO", proxima=antes["proxima"],
+                publicacao_autorizada=False))
+        supervisor.assert_called_once()
+        fabrica.return_value.assert_called_once_with(permitir_renovacao=False)
+        with self.abrir() as h:
+            self.assertEqual(h.status(), antes)
+            self.assertEqual(antes["fase"], "PRONTO")
+            self.assertFalse(antes["requer_reconciliacao"])
+            self.assertEqual(len(h.listar(self.oferta, grau_verificacao="OBSERVADO")), 1)
+
+    def test_cli_journal_oauth_ausente_impede_worker(self):
+        self.oauth.write_text(
+            "MERCADO_LIVRE_ACCESS_TOKEN=access-ficticio\n"
+            "MERCADO_LIVRE_REFRESH_TOKEN=refresh-ficticio\n"
+            "MERCADO_LIVRE_TOKEN_EXPIRA_EM=4102444800\n", encoding="utf-8")
+        with self.abrir():
+            pass
+        with patch("homologar_coleta._supervisionar") as supervisor:
+            codigo, saida, erros = self.executar_cli()
+        self.assertEqual(codigo, 2)
+        self.assertEqual(json.loads(saida)["codigo"], "oauth_nao_confirmado")
+        self.assertNotIn("access-ficticio", saida+erros)
+        supervisor.assert_not_called()
+        self.assertFalse(self.oauth.with_name(self.oauth.name+".oauth.estado.json").exists())
+        with self.abrir() as h:
+            self.assertTrue(h.status()["intencao_pendente"])
+            self.assertEqual(h.status()["bloqueio"], "oauth_nao_confirmado")
+
+    def test_cli_worker_sem_encerramento_confirmado_preserva_intencao(self):
+        with self.abrir():
+            pass
+        resultado = dict(self.resultado, sucesso=False, motivo="worker_encerramento_nao_confirmado",
+            http_status=None, ofertas=[], ordem_revisao=[])
+        with patch("tokens_radar.ProvedorTokenRadar") as fabrica, patch(
+                "homologar_coleta._supervisionar", return_value=resultado) as supervisor:
+            fabrica.return_value.return_value = "token-ficticio"
+            codigo, saida, _ = self.executar_cli()
+        self.assertEqual(codigo, 2)
+        self.assertEqual(json.loads(saida)["codigo"], "worker_nao_encerrado")
+        supervisor.assert_called_once()
+        with self.abrir() as h:
+            self.assertEqual(h.status()["fase"], "EM_COLETA")
+            self.assertTrue(h.status()["requer_reconciliacao"])
+            self.assertIsNone(h._conexao.execute("SELECT pendente FROM agenda WHERE id=1").fetchone()[0])
+
+    def test_cli_falha_ao_persistir_403_mantem_intencao_apos_reinicio(self):
+        class ConexaoComFalha(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                if sql.startswith("UPDATE agenda SET bloqueio="):
+                    raise sqlite3.OperationalError("DETALHE_FICTICIO_PRIVADO")
+                return super().execute(sql, parameters)
+
+        with self.abrir():
+            pass
+        conectar = sqlite3.connect  # Preserva a barreira de SQLite temporário.
+        resultado = dict(self.resultado, sucesso=False, http_status=403, motivo="http_403",
+            ofertas=[], ordem_revisao=[])
+        with patch("tokens_radar.ProvedorTokenRadar") as fabrica, patch(
+                "homologar_coleta._supervisionar", return_value=resultado) as supervisor:
+            fabrica.return_value.return_value = "token-ficticio"
+            with patch("sqlite3.connect", side_effect=lambda *a, **kw: conectar(*a, **kw, factory=ConexaoComFalha)):
+                codigo, saida, erros = self.executar_cli()
+            reinicio, saida_reinicio, _ = self.executar_cli()
+        self.assertEqual(codigo, 2)
+        self.assertFalse(json.loads(saida)["persistencia_bloqueio_confirmada"])
+        self.assertEqual(json.loads(saida)["codigo"], "http_403")
+        self.assertNotIn("DETALHE_FICTICIO_PRIVADO", saida+erros)
+        self.assertEqual(reinicio, 2)
+        self.assertEqual(json.loads(saida_reinicio)["codigo"], "interrupcao_incerta")
+        supervisor.assert_called_once()
+        with self.abrir() as h:
+            self.assertTrue(h.status()["intencao_pendente"])
+            self.assertTrue(h.status()["requer_reconciliacao"])
+
+    def test_cli_falha_de_importacao_preserva_pacote_e_retomada_local(self):
+        with self.abrir():
+            pass
+        with patch("tokens_radar.ProvedorTokenRadar") as fabrica, patch(
+                "homologar_coleta._supervisionar", return_value=self.resultado) as supervisor:
+            fabrica.return_value.return_value = "token-ficticio"
+            with patch("revisao_manual.FilaRevisaoPersistente.adicionar_coleta",
+                       side_effect=sqlite3.OperationalError("DETALHE_FICTICIO_PRIVADO")):
+                codigo, saida, erros = self.executar_cli()
+            self.assertEqual(codigo, 2)
+            self.assertEqual(saida, "")
+            self.assertIn("radar_nao_confirmado", erros)
+            self.assertNotIn("DETALHE_FICTICIO_PRIVADO", erros)
+            with self.abrir() as h:
+                self.assertEqual(h.status()["fase"], "PENDENTE_IMPORTACAO")
+            codigo, saida, _ = self.executar_cli()
+        self.assertEqual(codigo, 0)
+        self.assertEqual(json.loads(saida)["estado"], "IMPORTACAO_RECUPERADA")
+        supervisor.assert_called_once()
+        self.assertEqual(len(self.fila.listar()), 1)
+
+    def test_cli_coleta_parcial_preserva_observacao_e_retorna_erro(self):
+        with self.abrir():
+            pass
+        resultado = dict(self.resultado, sucesso=False, motivo="orcamento_http_excedido")
+        with patch("tokens_radar.ProvedorTokenRadar") as fabrica, patch(
+                "homologar_coleta._supervisionar", return_value=resultado) as supervisor:
+            fabrica.return_value.return_value = "token-ficticio"
+            codigo, saida, _ = self.executar_cli()
+        self.assertEqual(codigo, 2)
+        self.assertEqual(json.loads(saida)["estado"], "COLETADO_PARCIAL")
+        supervisor.assert_called_once()
+        with self.abrir() as h:
+            self.assertEqual(len(h.listar(self.oferta, grau_verificacao="OBSERVADO")), 1)
+
+    def test_cli_coleta_adiada_retorna_erro(self):
+        with self.abrir():
+            pass
+        resultado = dict(self.resultado, sucesso=False, http_status=503, motivo="http_503",
+            ofertas=[], ordem_revisao=[])
+        with patch("tokens_radar.ProvedorTokenRadar") as fabrica, patch(
+                "homologar_coleta._supervisionar", return_value=resultado) as supervisor:
+            fabrica.return_value.return_value = "token-ficticio"
+            codigo, saida, _ = self.executar_cli()
+        self.assertEqual(codigo, 2)
+        self.assertEqual(json.loads(saida)["estado"], "ADIADO")
+        supervisor.assert_called_once()
+        with self.abrir() as h:
+            self.assertEqual(h.status()["falhas"], 1)
+
+    def test_recuperacao_local_nao_mascara_bloqueio(self):
+        with self.abrir() as h:
+            h._salvar_pendente(self.resultado, self.instante.timestamp(), area="informatica")
+            h._bloquear_execucao("http_403")
+            resultado = self.executar(h)
+            self.assertEqual(resultado["estado"], "BLOQUEADO")
+            self.assertEqual(resultado["codigo"], "http_403")
+            self.assertEqual(h.status()["bloqueio"], "http_403")
+        self.assertFalse(self.chamadas)
+        self.assertEqual(len(self.fila.listar()), 1)
 
     def test_desabilitado_nao_chama_coletor(self):
         with self.abrir() as h:
@@ -180,11 +366,13 @@ class RadarAutonomoTest(unittest.TestCase):
     def test_falha_local_depois_de_importar_replay_nao_duplica(self):
         with self.abrir() as h:
             original=self.fila.adicionar_coleta
-            def importar(pacote):
-                original(pacote)
+            def importar(pacote, **opcoes):
+                original(pacote, **opcoes)
                 raise RuntimeError("confirmação local perdida FICTICIA")
             with patch.object(self.fila,"adicionar_coleta",side_effect=importar),self.assertRaises(RuntimeError): self.executar(h)
-        with self.abrir() as h: self.executar(h,agora=100000)
+        with self.abrir() as h:
+            recuperado = self.executar(h,agora=100000)
+        self.assertEqual(recuperado["fichas_revisao"], dict(criadas=0, atualizadas=0, deduplicadas=1))
         self.assertEqual(len(self.fila.listar()),1)
         self.assertEqual(len(self.chamadas),1)
 

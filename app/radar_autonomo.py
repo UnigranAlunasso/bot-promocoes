@@ -1,5 +1,5 @@
 """Agenda e histórico dedicado. Import puro; execução desabilitada por padrão."""
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -10,6 +10,9 @@ import re
 import sqlite3
 import time
 
+import esquema_radar_v4
+from contagem_coleta import validar_contagem
+from telemetria_http import telemetria_indisponivel, validar_telemetria
 from modalidades_radar import AREAS
 from persistencia_observacoes import _HistoricoIsolado, _CAMPOS_OFERTA, _CAMPOS, _identidade
 from persistencia_revisao import _arquivo_regular, _sem_coleta_ativa, carregar_json_publico
@@ -33,6 +36,46 @@ _INTERVALO_REVISITA = 21600
 
 class TokenNaoConfirmado(RuntimeError):
     pass
+
+
+class PersistenciaCicloIncerta(RuntimeError):
+    def __init__(self, estado_persistido):
+        super().__init__("persistencia_local_nao_confirmada")
+        self.estado_persistido = estado_persistido
+
+
+def _bloqueio_do_resultado(resultado):
+    if not isinstance(resultado, dict):
+        return ""
+    motivo, status = resultado.get("motivo"), resultado.get("http_status")
+    negativas = ("http_401", "http_403", "http_429")
+    if type(status) is int and 400 <= status < 500:
+        return f"http_{status}" if status in (401, 403, 429) else "acesso_negado"
+    if motivo in negativas:
+        return motivo if status is None else "acesso_negado"
+    if motivo == "worker_encerramento_nao_confirmado":
+        return "worker_nao_encerrado"
+    if motivo in ("worker_nao_confirmou_resultado", "worker_comunicacao_falhou"):
+        return "worker_inconclusivo"
+    if motivo in ("timeout", "falha_conexao", "prazo_global_excedido", "interrompida_pelo_operador"):
+        return "interrupcao_incerta"
+    return ""
+
+
+def _validar_resultado_coleta(resultado, revisita):
+    if (not isinstance(resultado, dict) or resultado.get("publicacao") is not False
+            or resultado.get("modalidade") != "automatico" or resultado.get("perfil") != "homologacao_coleta"
+            or not isinstance(resultado.get("ofertas"), list) or len(resultado["ofertas"]) > 3):
+        raise ValueError("resultado_radar_invalido")
+    if revisita is not None and any(_identidade(o) != _identidade({**revisita, "moeda":"BRL"})
+            for o in resultado["ofertas"]):
+        raise ValueError("revisita_identidade_divergente")
+
+
+def _relatar_contagem(decisao, resultado):
+    if isinstance(resultado, dict) and validar_contagem(resultado.get("contagem_coleta")):
+        decisao["contagem_coleta"] = resultado["contagem_coleta"]
+    return decisao
 
 
 def validar_categorias(categorias):
@@ -84,11 +127,15 @@ def _json(objeto):
 
 
 def _objetos_esperados(versao):
-    objetos = [("agenda", "table", _ESTADO),
+    agenda = _ESTADO
+    if versao == 4:
+        agenda = _ESTADO[:-1] + ", " + esquema_radar_v4.CICLO_ATUAL + ")"
+    objetos = [("agenda", "table", agenda),
         ("observacoes_preco", "table", _HistoricoIsolado.SQL.strip().replace("IF NOT EXISTS ", "")),
         ("recentes", "table", _RECENTES)]
     if versao >= 2: objetos.append(("acompanhamentos", "table", _ACOMPANHAMENTOS))
     if versao >= 3: objetos.append(("reconciliacoes", "table", _RECONCILIACOES))
+    if versao == 4: objetos.extend((nome, "table", sql) for nome, sql in esquema_radar_v4.TABELAS)
     return sorted(objetos)
 
 
@@ -129,10 +176,12 @@ class HistoricoRadar(_HistoricoIsolado):
     """Reutiliza snapshots; este armazenamento aceita exclusivamente OBSERVADO."""
     def __init__(self, con, raiz):
         self._conexao, self.raiz = con, raiz
+        self._versao = 3  # Fixada ao abrir. Um handle antigo recusa um banco que mudou de versão.
         info = (raiz / "radar.sqlite3").stat()
         self._identidade = (info.st_dev, info.st_ino)
 
     def registrar(self, oferta, *, evidencias=None, agora=None):
+        if self._versao == 4: raise ValueError("reserva_v4_obrigatoria")
         if evidencias is not None: raise ValueError("radar_nao_promove_evidencia_comercial")
         from ofertas_catalogo import criar_observacao_preco
         registro=criar_observacao_preco(oferta,agora=agora)
@@ -177,9 +226,14 @@ class HistoricoRadar(_HistoricoIsolado):
         ultima = self._conexao.execute("SELECT COALESCE(MAX(id),0) FROM reconciliacoes").fetchone()[0]
         contexto = hashlib.sha256(_json(dict(cursor=r[0],proxima=r[1],fase=r[2],bloqueio=r[3],
             falhas=r[4],ultima_reconciliacao=ultima)).encode()).hexdigest() if requer else None
-        return dict(cursor=r[0], proxima=r[1], fase=r[2], bloqueio=r[3], falhas=r[4],
+        estado = dict(cursor=r[0], proxima=r[1], fase=r[2], bloqueio=r[3], falhas=r[4],
             http_status={"http_401":401,"http_403":403,"http_429":429}.get(r[3]),
             intencao_pendente=r[2] == "EM_COLETA", requer_reconciliacao=requer, contexto_reconciliacao=contexto)
+        if self._versao == 4:
+            ciclo, pendente = self._conexao.execute(
+                "SELECT ciclo_atual_id,pendente IS NOT NULL FROM agenda WHERE id=1").fetchone()
+            estado.update(ciclo_atual_id=ciclo, pacote_pendente=bool(pendente))
+        return estado
 
     def _validar(self):
         _sem_coleta_ativa()
@@ -192,10 +246,10 @@ class HistoricoRadar(_HistoricoIsolado):
         for sufixo in ("-wal", "-shm", "-journal"):
             _arquivo_regular(self.raiz / ("radar.sqlite3"+sufixo), ausente=True)
         con = self._conexao
-        if (con.execute("PRAGMA application_id").fetchone()[0], con.execute("PRAGMA user_version").fetchone()[0]) != (_APP,3):
+        if (con.execute("PRAGMA application_id").fetchone()[0], con.execute("PRAGMA user_version").fetchone()[0]) != (_APP,self._versao):
             raise ValueError("banco_nao_e_historico_radar")
         objetos = con.execute("SELECT name,type,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY name").fetchall()
-        if objetos != _objetos_esperados(3):
+        if objetos != _objetos_esperados(self._versao):
             raise ValueError("esquema_radar_incompativel")
 
     @contextmanager
@@ -294,8 +348,10 @@ class HistoricoRadar(_HistoricoIsolado):
         alvo = min(candidatas, key=lambda c:c[:3])[3]
         return {k:alvo[k] for k in ("item_id", "product_id", "vendedor", "variacao")}
 
-    def _salvar_pendente(self, resultado, agora, *, area=None):
+    def _salvar_pendente(self, resultado, agora, *, area=None, ciclo_id=None):
         from ofertas_catalogo import criar_observacao_preco
+        if self._versao == 4 and (ciclo_id is None or not self._conexao.in_transaction):
+            raise ValueError("reserva_v4_obrigatoria")
         ofertas = [{k: o[k] for k in _CAMPOS_OFERTA if k in o} for o in resultado["ofertas"]]
         # Projeção só pública; nenhuma mensagem livre de erro, header ou token.
         pacote = dict(ofertas=ofertas)
@@ -322,12 +378,17 @@ class HistoricoRadar(_HistoricoIsolado):
             selecionadas.append(ofertas[i])
         pacote["ofertas"] = selecionadas
         texto = _json(pacote)
-        with self._conexao:
-            self._conexao.execute("BEGIN IMMEDIATE")
+        with (self._conexao if ciclo_id is None else nullcontext()):
+            if ciclo_id is None:
+                self._conexao.execute("BEGIN IMMEDIATE")
             if self._conexao.execute("SELECT pendente FROM agenda WHERE id=1").fetchone()[0] is not None:
                 raise ValueError("importacao_pendente_nao_pode_ser_sobrescrita")
             for oferta in ofertas:
-                self._registrar_registro(criar_observacao_preco(oferta))
+                registro = criar_observacao_preco(oferta)
+                self._registrar_registro(registro)
+                if ciclo_id is not None:
+                    self._conexao.execute("INSERT INTO ciclos_observacoes VALUES(?,?) "
+                        "ON CONFLICT(ciclo_id,observacao_id) DO NOTHING", (ciclo_id, registro["observacao_id"]))
                 self._conexao.execute("INSERT INTO recentes VALUES(?,?) ON CONFLICT(product_id) DO UPDATE SET observado=excluded.observado",
                     (oferta["product_id"], agora))
                 self._acompanhar(oferta, agora, area=area)
@@ -338,12 +399,14 @@ class HistoricoRadar(_HistoricoIsolado):
             raise ValueError("intencao_nao_reconciliada")
         linha = self._conexao.execute("SELECT pendente FROM agenda WHERE id=1").fetchone()
         pacote = carregar_json_publico(linha[0])
-        fila.adicionar_coleta(pacote)
-        with self._conexao:
-            self._conexao.execute("BEGIN IMMEDIATE")
+        importacao = fila.adicionar_coleta(pacote, com_contagem=True)
+        with self._transacao_agenda():
             self._validar()
-            cursor = self._conexao.execute("UPDATE agenda SET fase='PRONTO',pendente=NULL WHERE id=1 AND pendente=?", (linha[0],))
+            liberar = ",ciclo_atual_id=CASE WHEN bloqueio='' THEN NULL ELSE ciclo_atual_id END" if self._versao == 4 else ""
+            cursor = self._conexao.execute("UPDATE agenda SET fase='PRONTO',pendente=NULL" + liberar +
+                " WHERE id=1 AND pendente=?", (linha[0],))
             if cursor.rowcount != 1: raise ValueError("importacao_pendente_alterada")
+        return importacao["fichas"]
 
     def _bloquear_execucao(self, codigo):
         """O bloqueio explicativo é adicional à intenção EM_COLETA já confirmada.
@@ -363,8 +426,98 @@ class HistoricoRadar(_HistoricoIsolado):
         return dict(estado="BLOQUEADO", codigo=codigo,
             persistencia_bloqueio_confirmada=True, publicacao_autorizada=False)
 
+    @contextmanager
+    def _transacao_agenda(self):
+        try:
+            with self._conexao:
+                self._conexao.execute("BEGIN IMMEDIATE")
+                yield
+        except (sqlite3.Error, KeyboardInterrupt):
+            if self._versao != 4:
+                raise
+            # A conexão que falhou não atesta o resultado de seu próprio commit.
+            # Uma leitura independente, sob o lock do supervisor, nunca autoriza retry.
+            estado = None
+            try:
+                uri = (self.raiz / "radar.sqlite3").as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as leitura:
+                    leitura.execute("PRAGMA query_only=ON")
+                    leitura.execute("BEGIN")
+                    consulta = HistoricoRadar(leitura, self.raiz)
+                    consulta._versao = 4
+                    if consulta._identidade != self._identidade:
+                        raise ValueError("arquivo_radar_substituido")
+                    agenda = consulta.status()
+                    esquema_radar_v4.validar_totais(leitura)
+                    estado = dict(fase=agenda["fase"], bloqueio=agenda["bloqueio"],
+                                  pacote_pendente=agenda["pacote_pendente"], ciclo_id=agenda["ciclo_atual_id"])
+                    ultimo = leitura.execute("SELECT id,estado,total_tentativas FROM ciclos_http ORDER BY id DESC LIMIT 1").fetchone()
+                    estado["ultimo_ciclo"] = dict(zip(("id","estado","total_tentativas"), ultimo)) if ultimo else None
+            except (OSError, ValueError, sqlite3.Error):
+                estado = None
+            raise PersistenciaCicloIncerta(estado) from None
+
+    def _finalizar_ciclo_v4(self, ciclo_id, resultado, *, area, instante, intervalo, falhas, revisita,
+                            erro_coletor=None):
+        telemetria = telemetria_indisponivel(ciclo_id)
+        bloqueio = _bloqueio_do_resultado(resultado)
+        ofertas = []
+        sucesso = transitoria = False
+        if isinstance(erro_coletor, TokenNaoConfirmado):
+            # O provedor falhou antes de o supervisor criar o worker.
+            telemetria.update(estado="COMPLETA", total_tentativas=0)
+            bloqueio = "oauth_nao_confirmado"
+        elif not isinstance(resultado, dict):
+            bloqueio = "interrupcao_incerta"
+        else:
+            envelope = resultado.get("telemetria")
+            status = resultado.get("http_status")
+            if ("requisicoes" in resultado and "http_status" in resultado
+                    and (status is None or type(status) is int)
+                    and validar_telemetria(envelope, resultado["requisicoes"], ciclo_id=ciclo_id)):
+                eventos = envelope["eventos"]
+                if status == (eventos[-1]["http_status"] if eventos else None):
+                    telemetria = envelope
+            try:
+                _validar_resultado_coleta(resultado, revisita)
+                if telemetria["estado"] != "INDISPONIVEL" and telemetria["eventos"]:
+                    ofertas = resultado["ofertas"]
+            except (KeyError, ValueError, TypeError):
+                bloqueio = bloqueio or "worker_inconclusivo"
+            if telemetria["estado"] != "COMPLETA":
+                bloqueio = bloqueio or "worker_inconclusivo"
+            sucesso = (resultado.get("sucesso") is True and all(
+                e["resultado"] == "CORPO_PROCESSADO" for e in telemetria["eventos"]))
+            if resultado.get("ofertas") and not ofertas:
+                bloqueio = bloqueio or "worker_inconclusivo"
+            transitoria = type(status) is int and 500 <= status < 600
+            parcial = status == 200 and resultado.get("motivo") in ("limite_produtos_atingido", "orcamento_http_excedido")
+            if not (sucesso or transitoria or parcial):
+                bloqueio = bloqueio or "worker_inconclusivo"
+        with self._transacao_agenda():
+            self._validar()
+            esquema_radar_v4.gravar_telemetria(self._conexao, ciclo_id, telemetria)
+            if bloqueio:
+                self._conexao.execute("UPDATE agenda SET bloqueio=? WHERE id=1", (bloqueio,))
+            if ofertas:
+                self._salvar_pendente(resultado, instante, area=area, ciclo_id=ciclo_id)
+                _validar_metadados_persistidos(self._conexao)
+            elif not bloqueio:
+                self._conexao.execute("UPDATE agenda SET fase='PRONTO',ciclo_atual_id=NULL,falhas=0 WHERE id=1")
+            if transitoria and not bloqueio:
+                proxima = instante + min(21600, intervalo * 2**min(falhas+1, 6))
+                self._conexao.execute("UPDATE agenda SET falhas=?,proxima=? WHERE id=1", (min(falhas+1, 100), proxima))
+        if bloqueio:
+            return dict(estado="BLOQUEADO", codigo=bloqueio, persistencia_bloqueio_confirmada=True, publicacao_autorizada=False)
+        if transitoria and not ofertas:
+            return dict(estado="ADIADO", codigo="coleta_ou_persistencia_nao_confirmada", publicacao_autorizada=False)
+        return dict(estado="COLETADO" if sucesso and not transitoria else "COLETADO_PARCIAL",
+                    area=area, publicacao_autorizada=False)
+
     def executar_se_devido(self, *, fila, coletar, habilitado=False, intervalo=900, agora=None):
         if habilitado is not True: return dict(estado="DESABILITADO", publicacao_autorizada=False)
+        if self._versao == 4 and self._conexao.execute("PRAGMA query_only").fetchone() == (1,):
+            raise ValueError("radar_v4_aberto_para_consulta")
         if type(intervalo) is not int or not 300 <= intervalo <= 86400: raise ValueError("intervalo_radar_invalido")
         instante = time.time() if agora is None else agora
         if type(instante) not in (int,float) or not 0 <= instante < 10**12: raise ValueError("relogio_radar_invalido")
@@ -377,8 +530,10 @@ class HistoricoRadar(_HistoricoIsolado):
             # Também recupera checkpoints antigos que ficaram com fase PRONTO
             # após um erro posterior ao commit. O pacote é a fonte durável.
             if self._conexao.execute("SELECT pendente FROM agenda WHERE id=1").fetchone()[0] is not None:
-                self._importar_pendente(fila)
-                return dict(estado="IMPORTACAO_RECUPERADA", publicacao_autorizada=False)
+                fichas = self._importar_pendente(fila)
+                if s["bloqueio"]:
+                    return dict(estado="BLOQUEADO", codigo=s["bloqueio"], fichas_revisao=fichas, publicacao_autorizada=False)
+                return dict(estado="IMPORTACAO_RECUPERADA", fichas_revisao=fichas, publicacao_autorizada=False)
             if s["fase"] == "PENDENTE_IMPORTACAO": raise ValueError("importacao_pendente_ausente")
             if s["bloqueio"]: return dict(estado="BLOQUEADO", codigo=s["bloqueio"], publicacao_autorizada=False)
             if s["proxima"] > instante: return dict(estado="AGUARDANDO", proxima=s["proxima"], publicacao_autorizada=False)
@@ -387,9 +542,16 @@ class HistoricoRadar(_HistoricoIsolado):
             area = AREAS[s["cursor"]]
             revisita = self._selecionar_revisita(area, instante)
             recentes = tuple(r[0] for r in self._conexao.execute("SELECT product_id FROM recentes WHERE observado>? ORDER BY observado DESC LIMIT 20", (instante-21600,)))
-            with self._conexao:
-                self._conexao.execute("BEGIN IMMEDIATE")
+            ciclo_id = None
+            with self._transacao_agenda():
                 self._validar()
+                if self._versao == 4:
+                    ciclo_id = self._conexao.execute(
+                        "INSERT INTO ciclos_http(estado) VALUES('INDISPONIVEL')").lastrowid
+                    vinculada = self._conexao.execute(
+                        "UPDATE agenda SET ciclo_atual_id=? WHERE id=1 AND ciclo_atual_id IS NULL", (ciclo_id,))
+                    if vinculada.rowcount != 1:
+                        raise ValueError("ciclo_anterior_nao_resolvido")
                 cursor = self._conexao.execute("UPDATE agenda SET cursor=?,proxima=?,fase='EM_COLETA' "
                     "WHERE id=1 AND fase='PRONTO' AND bloqueio='' AND pendente IS NULL",
                     ((s["cursor"]+1)%8, instante+intervalo))
@@ -402,43 +564,39 @@ class HistoricoRadar(_HistoricoIsolado):
             conclusao_confirmada = False
             bloqueio = ""
             diagnostico_bloqueio = None
+            opcoes = dict(produtos_recentes=recentes)
+            if revisita is not None: opcoes["revisita"] = revisita
+            if ciclo_id is not None:
+                erro = None
+                try:
+                    resultado = coletar(area, config[area], ciclo_id=ciclo_id, **opcoes)
+                except Exception as exc:
+                    erro, resultado = exc, None
+                decisao = self._finalizar_ciclo_v4(ciclo_id, resultado, area=area, instante=instante,
+                    intervalo=intervalo, falhas=s["falhas"], revisita=revisita, erro_coletor=erro)
+                if self.status()["fase"] == "PENDENTE_IMPORTACAO":
+                    fichas = self._importar_pendente(fila)
+                    decisao.update(fichas_revisao=fichas,
+                        fora_da_revisao_por_diversificacao=len(resultado["ofertas"]) - sum(fichas.values()))
+                return _relatar_contagem(decisao, resultado)
             try:
-                opcoes = dict(produtos_recentes=recentes)
-                if revisita is not None: opcoes["revisita"] = revisita
                 resultado = coletar(area, config[area], **opcoes)
                 if isinstance(resultado,dict):
-                    motivo = resultado.get("motivo")
-                    bloqueio = ("acesso_negado" if resultado.get("http_status") in range(400,500)
-                        or motivo in {"http_401","http_403","http_429"} else
-                        "worker_nao_encerrado" if motivo == "worker_encerramento_nao_confirmado" else
-                        "worker_inconclusivo" if motivo in {"worker_nao_confirmou_resultado","worker_comunicacao_falhou"} else
-                        "interrupcao_incerta" if motivo in {"timeout","falha_conexao","prazo_global_excedido",
-                            "interrompida_pelo_operador"} else "")
+                    bloqueio = _bloqueio_do_resultado(resultado)
                     if bloqueio:
-                        if bloqueio == "acesso_negado":
-                            status_http = resultado.get("http_status")
-                            if type(status_http) is int and status_http in {401,403,429}:
-                                bloqueio = f"http_{status_http}"
-                            elif status_http is None and motivo in {"http_401","http_403","http_429"}:
-                                bloqueio = motivo
                         diagnostico_bloqueio = self._bloquear_execucao(bloqueio)
                         if (not diagnostico_bloqueio["persistencia_bloqueio_confirmada"]
                                 or bloqueio in {"worker_nao_encerrado","worker_inconclusivo"}):
-                            return diagnostico_bloqueio
-                if (not isinstance(resultado,dict) or resultado.get("publicacao") is not False
-                        or resultado.get("modalidade") != "automatico" or resultado.get("perfil") != "homologacao_coleta"
-                        or not isinstance(resultado.get("ofertas"),list) or len(resultado["ofertas"]) > 3):
-                    raise ValueError("resultado_radar_invalido")
-                if revisita is not None and any(_identidade(o) != _identidade({**revisita,"moeda":"BRL"})
-                        for o in resultado["ofertas"]):
-                    raise ValueError("revisita_identidade_divergente")
-                if diagnostico_bloqueio and not resultado["ofertas"]: return diagnostico_bloqueio
+                            return _relatar_contagem(diagnostico_bloqueio, resultado)
+                _validar_resultado_coleta(resultado, revisita)
+                if diagnostico_bloqueio and not resultado["ofertas"]:
+                    return _relatar_contagem(diagnostico_bloqueio, resultado)
                 conclusao_confirmada = (not bloqueio and (resultado.get("sucesso") is True
                     or resultado.get("http_status") in range(500,600)
                     or resultado.get("http_status") == 200 and resultado.get("motivo") in
                         {"limite_produtos_atingido","orcamento_http_excedido"}))
                 if not conclusao_confirmada and not bloqueio:
-                    return self._bloquear_execucao("worker_inconclusivo")
+                    return _relatar_contagem(self._bloquear_execucao("worker_inconclusivo"), resultado)
                 transitoria = resultado.get("http_status") in range(500,600)
                 if transitoria and not resultado["ofertas"]:
                     raise ConnectionError()
@@ -466,12 +624,19 @@ class HistoricoRadar(_HistoricoIsolado):
                 except sqlite3.Error:
                     return dict(estado="BLOQUEADO",codigo="persistencia_local_nao_confirmada",publicacao_autorizada=False)
                 bloqueio=self.status()["bloqueio"]
-                return dict(estado="BLOQUEADO",codigo=bloqueio,publicacao_autorizada=False) if bloqueio else dict(
-                    estado="ADIADO", codigo="coleta_ou_persistencia_nao_confirmada",publicacao_autorizada=False)
-            self._importar_pendente(fila)
+                if bloqueio:
+                    return _relatar_contagem(dict(estado="BLOQUEADO",codigo=bloqueio,publicacao_autorizada=False), resultado)
+                return _relatar_contagem(dict(estado="ADIADO", codigo="coleta_ou_persistencia_nao_confirmada",
+                    publicacao_autorizada=False), resultado)
+            fichas = self._importar_pendente(fila)
+            revisao = dict(fichas_revisao=fichas,
+                fora_da_revisao_por_diversificacao=len(resultado["ofertas"]) - sum(fichas.values()))
             bloqueio=self.status()["bloqueio"]
-            if bloqueio: return dict(estado="BLOQUEADO",codigo=bloqueio,publicacao_autorizada=False)
-            return dict(estado="COLETADO_PARCIAL" if transitoria else "COLETADO", area=area, publicacao_autorizada=False)
+            if bloqueio:
+                return _relatar_contagem(dict(estado="BLOQUEADO", codigo=bloqueio,
+                    publicacao_autorizada=False, **revisao), resultado)
+            estado = "COLETADO" if resultado.get("sucesso") is True and not transitoria else "COLETADO_PARCIAL"
+            return _relatar_contagem(dict(estado=estado, area=area, publicacao_autorizada=False, **revisao), resultado)
 
     def desbloquear(self, confirmacao, *, decisao=None, contexto=None):
         if confirmacao != "REVALIDAR_RADAR": raise ValueError("confirmacao_radar_invalida")
@@ -483,7 +648,8 @@ class HistoricoRadar(_HistoricoIsolado):
             if contexto != s["contexto_reconciliacao"]: raise ValueError("contexto_reconciliacao_alterado")
             self._conexao.execute("INSERT INTO reconciliacoes(decidido_em,fase_anterior,bloqueio_anterior,decisao) VALUES(?,?,?,?)",
                 (datetime.now(timezone.utc).isoformat(),s["fase"],s["bloqueio"],decisao))
-            self._conexao.execute("UPDATE agenda SET bloqueio='',fase=CASE WHEN fase='EM_COLETA' THEN 'PRONTO' ELSE fase END WHERE id=1")
+            liberar = ",ciclo_atual_id=CASE WHEN pendente IS NULL THEN NULL ELSE ciclo_atual_id END" if self._versao == 4 else ""
+            self._conexao.execute("UPDATE agenda SET bloqueio='',fase=CASE WHEN fase='EM_COLETA' THEN 'PRONTO' ELSE fase END" + liberar + " WHERE id=1")
 
     def oportunidades(self, fila):
         """Ranking consultivo local; nunca elegibilidade comercial ou envio."""
@@ -530,18 +696,22 @@ def gift_card_nominal(oferta):
 
 
 @contextmanager
-def abrir_radar(diretorio, *, categorias=None):
+def abrir_radar(diretorio, *, categorias=None, migrar_v4=False, operar_v4=False):
     _sem_coleta_ativa()
     raiz = Path(diretorio).absolute()
     if raiz.name != "radar_autonomo" or any(p.casefold() in {"data", ".git", ".env", "backups", "logs"} for p in raiz.parts):
         raise ValueError("diretorio_exclusivo_radar_obrigatorio")
     for p in (raiz,*raiz.parents):
         if p.is_symlink() or p.is_junction(): raise ValueError("diretorio_radar_inseguro")
-    raiz.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if type(migrar_v4) is not bool or type(operar_v4) is not bool or (migrar_v4 and operar_v4):
+        raise ValueError("opcao_migracao_invalida")
+    if not migrar_v4: raiz.mkdir(mode=0o700, parents=True, exist_ok=True)
     banco, marca = raiz/"radar.sqlite3", raiz/".radar-v1"
     for p in (banco,marca,*(Path(str(banco)+s) for s in ("-wal","-shm","-journal"))): _arquivo_regular(p, ausente=True)
+    if migrar_v4 and not (banco.is_file() and marca.is_file()):
+        raise ValueError("migracao_exige_radar_existente")
     with _exclusivo(raiz):
-        if not banco.exists() and not marca.exists():
+        if not migrar_v4 and not banco.exists() and not marca.exists():
             config = validar_categorias(categorias)
             with os.fdopen(os.open(banco, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600),"wb"): pass
             with closing(sqlite3.connect(banco)) as con, con:
@@ -556,10 +726,15 @@ def abrir_radar(diretorio, *, categorias=None):
             raise ValueError("armazenamento_radar_nao_reconhecido")
     con = sqlite3.connect(banco.as_uri()+"?mode=rw", uri=True, timeout=5)
     try:
+        con.execute("PRAGMA foreign_keys=ON")
+        if con.execute("PRAGMA foreign_keys").fetchone() != (1,):
+            raise ValueError("chaves_estrangeiras_radar_inativas")
         historico = HistoricoRadar(con, raiz)
         with _exclusivo(raiz), con:
             con.execute("BEGIN IMMEDIATE")
             versao = con.execute("PRAGMA user_version").fetchone()[0]
+            if migrar_v4 and versao not in (3, 4):
+                raise ValueError("migracao_v4_exige_v3_reconhecido")
             if versao in (1,2):
                 # Atualização aditiva somente da base dedicada reconhecida.
                 # Conferir o contrato inteiro antes de executar qualquer DDL.
@@ -577,10 +752,26 @@ def abrir_radar(diretorio, *, categorias=None):
                         historico._acompanhar(oferta, _instante(observado).timestamp())
                 con.execute(_RECONCILIACOES)
                 con.execute("PRAGMA user_version=3")
+            if versao == 4:
+                historico._versao = 4
             historico.status()
             guardada = _validar_metadados_persistidos(con)  # Também v3, antes do commit.
             if categorias is not None:
                 if guardada != validar_categorias(categorias): raise ValueError("configuracao_radar_divergente")
+            if migrar_v4 and versao == 3:
+                esquema_radar_v4.validar_integridade(con)
+                for _, ddl in esquema_radar_v4.TABELAS:
+                    con.execute(ddl)
+                con.execute("ALTER TABLE agenda ADD COLUMN " + esquema_radar_v4.CICLO_ATUAL)
+                con.execute("PRAGMA user_version=4")
+                historico._versao = 4
+                historico.status()
+                _validar_metadados_persistidos(con)
+            if historico._versao == 4:
+                esquema_radar_v4.validar_integridade(con)
+                esquema_radar_v4.validar_totais(con)
+        if historico._versao == 4 and not operar_v4:
+            con.execute("PRAGMA query_only=ON")
         yield historico
     finally: con.close()
 
@@ -589,7 +780,7 @@ def criar_coletor(provedor_token, *, renovacao_autorizada=False):
     """Provedor chamado só depois da intenção durável e sem bloqueio anterior."""
     if not callable(provedor_token) or type(renovacao_autorizada) is not bool:
         raise ValueError("provedor_token_invalido")
-    def coletar(area, categoria, *, produtos_recentes, revisita=None):
+    def coletar(area, categoria, *, produtos_recentes, revisita=None, ciclo_id=None):
         from types import SimpleNamespace
         from homologar_coleta import _supervisionar
         token = ""
@@ -602,6 +793,7 @@ def criar_coletor(provedor_token, *, renovacao_autorizada=False):
                 sem_tendencias=False, max_produtos=3, max_ofertas=3, evidencias_publicas=True,
                 verificar_evidencias=False, ignorar_produto=produtos_recentes)
             args.revisita = revisita
+            args.ciclo_id = ciclo_id
             return _supervisionar(args, token)
         finally: token = ""
     return coletar
@@ -613,7 +805,7 @@ def main(argv=None):
     class Parser(argparse.ArgumentParser):
         def error(self,message): self.exit(2,"argumentos_radar_invalidos; nao forneca credenciais.\n")
     p = Parser(description=__doc__)
-    p.add_argument("acao", choices=("inicializar","status","executar","desbloquear","oportunidades"))
+    p.add_argument("acao", choices=("inicializar","status","executar","desbloquear","oportunidades","migrar-v4"))
     p.add_argument("--diretorio", required=True)
     p.add_argument("--diretorio-revisao")
     p.add_argument("--habilitar-agendamento", action="store_true")
@@ -630,8 +822,17 @@ def main(argv=None):
         if (args.autorizar_renovacao_oauth or args.autorizar_radar_sem_publicacao) and not args.oauth_config:
             raise ValueError("provedor_privado_explicito_obrigatorio")
         config = carregar_json_publico(sys.stdin.buffer.read(1048577)) if args.acao == "inicializar" else None
-        with abrir_radar(args.diretorio, categorias=config) as h:
-            if args.acao in {"inicializar","status"}: print(_json(h.status())); return 0
+        with abrir_radar(args.diretorio, categorias=config, migrar_v4=args.acao == "migrar-v4",
+                         operar_v4=args.acao in ("executar", "desbloquear")) as h:
+            if args.acao == "migrar-v4":
+                print(_json(dict(estado="ESQUEMA_V4_VALIDADO", user_version=4)))
+                return 0
+            if args.acao in {"inicializar","status"}:
+                estado = h.status()
+                if h._versao == 4:
+                    estado["user_version"] = 4
+                print(_json(estado))
+                return 0
             if args.acao == "oportunidades":
                 from revisao_manual import FilaRevisaoPersistente
                 if not args.diretorio_revisao: raise ValueError("revisao_obrigatoria")
@@ -644,7 +845,8 @@ def main(argv=None):
                     decisao=decisao,contexto=contexto)
                 return 0
             estado = h.status()
-            if estado["requer_reconciliacao"]:
+            importar_local = h._versao == 4 and estado["pacote_pendente"] and not estado["intencao_pendente"]
+            if estado["requer_reconciliacao"] and not importar_local:
                 print(_json(dict(estado="BLOQUEADO",codigo=estado["bloqueio"] or "interrupcao_incerta",
                     http_status=estado["http_status"], publicacao_autorizada=False)))
                 return 2
@@ -653,27 +855,38 @@ def main(argv=None):
                 if not sys.stdin.isatty(): raise ValueError("terminal_ou_autorizacao_explicita_obrigatorios")
                 if input("Autorize AUTORIZAR_RADAR_SEM_PUBLICACAO: ") != "AUTORIZAR_RADAR_SEM_PUBLICACAO": return 2
             token = ""
-            if args.oauth_config:
-                from tokens_radar import ProvedorTokenRadar
-                provedor = ProvedorTokenRadar(args.oauth_config,
-                    renovacao_automatica_autorizada=args.autorizar_renovacao_oauth)
-            else:
+            def provedor(*, permitir_renovacao):
+                nonlocal token
+                if args.oauth_config:
+                    from tokens_radar import ProvedorTokenRadar
+                    return ProvedorTokenRadar(args.oauth_config,
+                        renovacao_automatica_autorizada=args.autorizar_renovacao_oauth)(
+                            permitir_renovacao=permitir_renovacao)
                 import getpass
                 import warnings
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", getpass.GetPassWarning)
-                    token = getpass.getpass("Access Token temporário (mascarado; sem renovação): ")
-                provedor = lambda **kw: token
+                if not token:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", getpass.GetPassWarning)
+                        token = getpass.getpass("Access Token temporário (mascarado; sem renovação): ")
+                return token
             try:
                 from revisao_manual import FilaRevisaoPersistente
                 fila = FilaRevisaoPersistente(args.diretorio_revisao)
                 coletar = criar_coletor(provedor,renovacao_autorizada=args.autorizar_renovacao_oauth)
+                codigos_saida = {"COLETADO": 0, "AGUARDANDO": 0, "IMPORTACAO_RECUPERADA": 0,
+                    "BLOQUEADO": 2, "ADIADO": 2, "COLETADO_PARCIAL": 2}
                 while True:
                     r = h.executar_se_devido(fila=fila, coletar=coletar, habilitado=True, intervalo=args.intervalo)
+                    codigo_saida = codigos_saida[r["estado"]]
                     print(_json(r), flush=True)
-                    if not args.continuo or r["estado"] == "BLOQUEADO": return 0
+                    if codigo_saida or not args.continuo:
+                        return codigo_saida
                     time.sleep(30)
             finally: token = ""
+    except PersistenciaCicloIncerta as erro:
+        print(_json(dict(estado="BLOQUEADO", codigo="persistencia_local_nao_confirmada",
+            estado_persistido=erro.estado_persistido, publicacao_autorizada=False)))
+        return 2
     except (Exception,KeyboardInterrupt):
         print("radar_nao_confirmado; consulte status antes de retomar", file=sys.stderr)
         return 2

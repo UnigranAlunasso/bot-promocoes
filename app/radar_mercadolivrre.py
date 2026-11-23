@@ -947,8 +947,14 @@ def buscar_detalhes_produto(
         return None
 
     dados = _json_ml(resposta, "produto")
-    if obter_perfil() is not None and dados["id"] != product_id:
-        obter_perfil().falhar("resposta_incompativel")
+    perfil = obter_perfil()
+    if perfil is not None:
+        contagem = perfil.contagem["produtos"]
+        if perfil.revisita is not None:
+            contagem["recebidos"] += 1
+        if dados["id"] != product_id:
+            contagem["motivos"]["identidade_divergente"] += 1
+            perfil.falhar("resposta_incompativel")
     return dados
 
 
@@ -1155,6 +1161,9 @@ def encontrar_produto(
     deadline=None
 ):
     perfil = obter_perfil()
+    contagem = perfil.contagem["produtos"] if perfil is not None else None
+    if contagem is not None:
+        contagem["recebidos"] += len(mais_vendidos)
     automatico = perfil is not None and perfil.modalidade == "automatico"
     conhecidos, desconhecidos = [], []
     vistos = set(perfil._produtos_consultados) if perfil is not None else set()
@@ -1164,15 +1173,18 @@ def encontrar_produto(
         if (not isinstance(resultado, dict) or resultado.get("type") != "PRODUCT"
                 or not isinstance(resultado.get("id"), str)
                 or not re.fullmatch(r"MLB[0-9]+", resultado["id"])):
+            if contagem is not None: contagem["motivos"]["identidade_invalida"] += 1
             continue
         if resultado["id"] in vistos:
             if perfil is not None: perfil.busca["duplicados"] += 1
+            if contagem is not None: contagem["motivos"]["repetido_ou_recente"] += 1
             continue
         vistos.add(resultado["id"])
         nome = resultado.get("name")
         if isinstance(nome, str) and nome.strip():
             if not automatico and not produto_combina_com_termo(termo_validacao, nome):
                 if perfil is not None: perfil.busca["descartados_metadados"] += 1
+                if contagem is not None: contagem["motivos"]["termo_incompativel"] += 1
                 continue
             conhecidos.append(dict(nome=nome, candidato=resultado))
         else:
@@ -1180,7 +1192,7 @@ def encontrar_produto(
     ordenados = [r["candidato"] for r in priorizar_candidatos(termo_validacao, conhecidos)] + desconhecidos
     if perfil is not None:
         perfil.busca["conclusao"] = "sem_correspondencia_na_listagem" if not ordenados else "em_busca"
-    for resultado in ordenados:
+    for indice, resultado in enumerate(ordenados):
 
         perfil = obter_perfil()
         if not isinstance(resultado, dict):
@@ -1204,6 +1216,7 @@ def encontrar_produto(
 
         if perfil is not None:
             if perfil.produtos >= perfil.max_produtos:
+                contagem["fora_da_amostra"] += len(ordenados) - indice
                 perfil.busca["conclusao"] = "orcamento_esgotado"
                 perfil.falhar("limite_produtos_atingido")
             perfil.produtos += 1
@@ -1216,6 +1229,7 @@ def encontrar_produto(
         )
 
         if not produto:
+            if contagem is not None: contagem["motivos"]["detalhes_ausentes"] += 1
             continue
 
         nome = (
@@ -1230,12 +1244,15 @@ def encontrar_produto(
             nome
         ):
             if perfil is not None:
+                contagem["selecionados"] += 1
+                contagem["fora_da_amostra"] += len(ordenados) - indice - 1
                 perfil.produto_selecionado = produto
                 perfil.busca["conclusao"] = "produto_compativel"
             return produto
 
         if perfil is not None:
             perfil.busca["detalhes_incompativeis"] += 1
+            contagem["motivos"]["termo_incompativel"] += 1
 
     if perfil is not None and ordenados:
         perfil.busca["conclusao"] = "sem_correspondencia_na_amostra"
@@ -1373,19 +1390,27 @@ def buscar_ofertas(
     ofertas = dados.get("results", [])
     perfil = obter_perfil()
     if perfil is not None:
+        contagem = perfil.contagem["ofertas"]
+        contagem["recebidos"] += len(ofertas)
         if perfil.revisita is not None:
             alvo = perfil.revisita
             # Filtrar a identidade antes do teto de processamento. A resposta
             # completa continua limitada pelo streaming do perfil (256 KiB).
             # Presença no catálogo não comprova estoque, variação ou comissão.
-            ofertas = [o for o in ofertas if isinstance(o,dict) and o.get("item_id") == alvo["item_id"]
+            correspondentes = [o for o in ofertas if isinstance(o,dict) and o.get("item_id") == alvo["item_id"]
                 and type(o.get("seller_id")) is int and o["seller_id"] == alvo["vendedor"]
                 and (o.get("variation_id") is None if alvo["variacao"]["id"] is None else
                     type(o.get("variation_id")) is int and o["variation_id"] == alvo["variacao"]["id"])]
+            contagem["motivos"]["identidade_divergente"] += len(ofertas) - len(correspondentes)
+            ofertas = correspondentes
+        disponiveis = len(ofertas)
         ofertas = ofertas[:max(0, perfil.max_ofertas - perfil.examinadas)]
-    validas = filtrar_ofertas_catalogo(ofertas)
-    if perfil is not None:
+        contagem["fora_da_amostra"] += disponiveis - len(ofertas)
+        validas = filtrar_ofertas_catalogo(ofertas, descartes=contagem["motivos"])
         perfil.observar(getattr(perfil, "produto_selecionado", {"id": product_id, "name": "Não informado"}), ofertas, validas)
+        contagem["selecionados"] += len(validas)
+    else:
+        validas = filtrar_ofertas_catalogo(ofertas)
     return validas
 
 

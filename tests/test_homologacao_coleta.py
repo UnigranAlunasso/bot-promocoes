@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import traceback
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -190,8 +191,109 @@ class HomologacaoColetaTest(unittest.TestCase):
                 with self.assertRaisesRegex(InterromperColeta, "orcamento_http_excedido"):
                     httpx.get("https://api.mercadolibre.com/products/MLB100")
             self.assertEqual(perfil.requisicoes, 12)
-            self.assertFalse(perfil.resumo()["sucesso"])
+            resumo = perfil.resumo()
+            self.assertFalse(resumo["sucesso"])
+            self.assertEqual(resumo["telemetria"]["total_tentativas"], 12)
+            self.assertEqual([e["sequencia"] for e in resumo["telemetria"]["eventos"]], list(range(1, 13)))
         self.assertEqual(len(self.chamadas), 12)
+
+    def test_telemetria_tres_gets_ordenados_com_duracao_monotonica(self):
+        self.alterar = lambda pedido: setattr(self, "tempo", self.tempo + 0.125)
+        with self.perfil() as perfil:
+            for rota in ("/categories/MLB123", "/products/MLB100", "/products/MLB100/items"):
+                perfil.request("GET", "https://api.mercadolibre.com" + rota)
+            telemetria = perfil.resumo()["telemetria"]
+        self.assertEqual(telemetria, dict(versao=1, ciclo_id=None, estado="COMPLETA",
+            total_tentativas=3, eventos=[
+                dict(sequencia=i, familia=familia, metodo="GET", http_status=200,
+                     duracao_ms=125, resultado="CORPO_PROCESSADO")
+                for i, familia in enumerate(("consulta_categoria", "consulta_produto", "consulta_ofertas"), 1)
+            ]))
+        self.assertEqual(len(self.chamadas), 3)
+
+    def test_telemetria_sem_evento_quando_prazo_expira_antes_do_despacho(self):
+        from perfil_coleta import InterromperColeta
+
+        with self.perfil() as perfil:
+            prazo = perfil.restante
+
+            with patch.object(perfil, "restante") as tempo:
+                def limite():
+                    if tempo.call_count == 2:
+                        self.tempo = 160.0
+                    return prazo()
+                tempo.side_effect = limite
+                with self.assertRaisesRegex(InterromperColeta, "prazo_global_excedido"):
+                    perfil.request("GET", "https://api.mercadolibre.com/products/MLB100")
+            resumo = perfil.resumo()
+        self.assertEqual(resumo["motivo"], "prazo_global_excedido")
+        self.assertEqual(resumo["requisicoes"], 0)
+        self.assertEqual(resumo["telemetria"]["eventos"], [])
+        self.assertFalse(self.chamadas)
+
+    def test_telemetria_http_200_com_falha_de_leitura(self):
+        class Corpo(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"{}"
+                raise httpx.ReadError("CORPO_PRIVADO " + TOKEN)
+
+        transporte = httpx.MockTransport(lambda pedido: httpx.Response(
+            200, stream=Corpo(), request=pedido))
+        entrada = importlib.import_module("homologar_coleta")
+        resumo = entrada.executar_homologacao("fone", TOKEN, transporte=transporte)
+        evento, = resumo["telemetria"]["eventos"]
+        self.assertEqual(resumo["motivo"], "falha_conexao")
+        self.assertEqual(evento["http_status"], 200)
+        self.assertEqual(evento["resultado"], "FALHA_LEITURA")
+        self.assertNotIn("CORPO_PRIVADO", repr(resumo))
+        self.assertNotIn(TOKEN, json.dumps(resumo))
+
+    def test_telemetria_preserva_status_e_parada_em_erros_http(self):
+        for status in (401, 403, 429, 500, 503):
+            with self.subTest(status=status):
+                self.chamadas.clear()
+                self.falha = status
+                resumo = self.executar()
+                evento, = resumo["telemetria"]["eventos"]
+                self.assertEqual(evento["http_status"], status)
+                self.assertEqual(evento["resultado"], "HTTP_STATUS")
+                self.assertEqual(resumo["motivo"], f"http_{status}")
+                self.assertEqual(len(self.chamadas), 1)
+                self.assertNotIn("telegram.org", repr(resumo["telemetria"]))
+
+    def test_telemetria_timeout_e_falhas_sem_status(self):
+        for excecao, classe, estado in (
+                (httpx.ReadTimeout, "TIMEOUT_SEM_STATUS", "COMPLETA"),
+                (httpx.ConnectError, "FALHA_CONEXAO", "COMPLETA"),
+                (httpx.ReadError, "FALHA_APOS_ENVIO", "COMPLETA"),
+                (httpx.WriteError, "INCONCLUSIVA", "PARCIAL"),
+                (RuntimeError, "INCONCLUSIVA", "PARCIAL")):
+            with self.subTest(excecao=excecao.__name__):
+                self.chamadas.clear()
+                self.falha = excecao("TEXTO_PRIVADO " + TOKEN)
+                resumo = self.executar()
+                evento, = resumo["telemetria"]["eventos"]
+                self.assertIsNone(evento["http_status"])
+                self.assertEqual(evento["resultado"], classe)
+                self.assertEqual(resumo["telemetria"]["estado"], estado)
+                self.assertEqual(len(self.chamadas), 1)
+                self.assertNotIn("TEXTO_PRIVADO", repr(resumo))
+                self.assertNotIn(TOKEN, json.dumps(resumo))
+
+    def test_telemetria_erro_de_transporte_tem_traceback_sanitizado(self):
+        from perfil_coleta import InterromperColeta
+
+        self.falha = httpx.ConnectError("DETALHE_PRIVADO " + TOKEN)
+        with self.perfil() as perfil:
+            try:
+                perfil.request("GET", "https://api.mercadolibre.com/products/MLB100")
+            except InterromperColeta as erro:
+                diagnostico = "".join(traceback.format_exception(erro))
+            else:
+                self.fail("A falha de transporte precisa interromper a coleta")
+        self.assertIn("falha_conexao", diagnostico)
+        self.assertNotIn("DETALHE_PRIVADO", diagnostico)
+        self.assertNotIn(TOKEN, diagnostico)
 
     def test_prazo_global_impede_consulta_auxiliar_apos_60_segundos(self):
         from perfil_coleta import InterromperColeta
@@ -232,6 +334,7 @@ class HomologacaoColetaTest(unittest.TestCase):
                     perfil.request(metodo, url)
                 self.assertFalse(perfil.resumo()["sucesso"])
                 self.assertEqual(perfil.requisicoes, 0)
+                self.assertEqual(perfil.resumo()["telemetria"]["eventos"], [])
         self.assertEqual(self.chamadas, [])
 
     def test_request_preparada_e_http_post_direto_nao_contornam_barreira(self):
@@ -379,7 +482,7 @@ class HomologacaoColetaTest(unittest.TestCase):
     def test_supervisor_encaminha_token_somente_no_pipe_e_limita_60s(self):
         entrada = importlib.import_module("homologar_coleta")
         processo = Mock(returncode=0)
-        processo.communicate.return_value=(json.dumps(dict(perfil="homologacao_coleta", sucesso=True)), None)
+        processo.communicate.return_value = (json.dumps(self.executar()), None)
         criar = Mock(return_value=processo)
         args = types.SimpleNamespace(termo="fone de ouvido",max_produtos=1,max_ofertas=3)
         resultado = entrada._supervisionar(args,TOKEN,criar_processo=criar)
@@ -392,6 +495,118 @@ class HomologacaoColetaTest(unittest.TestCase):
         self.assertEqual(processo.communicate.call_args.kwargs["timeout"], 60)
         processo.kill.assert_not_called()
 
+    def supervisionar_saida(self, saida, codigo):
+        entrada = importlib.import_module("homologar_coleta")
+        processo = Mock(returncode=codigo)
+        processo.communicate.return_value = (saida, None)
+        args = types.SimpleNamespace(termo="fone de ouvido", max_produtos=1, max_ofertas=3)
+        return entrada._supervisionar(args, TOKEN, criar_processo=Mock(return_value=processo))
+
+    def assert_telemetria_indisponivel(self, resultado):
+        self.assertFalse(resultado["sucesso"])
+        self.assertIsNone(resultado["requisicoes"])
+        self.assertEqual(resultado["telemetria"], dict(versao=1, ciclo_id=None, estado="INDISPONIVEL",
+            total_tentativas=None, eventos=[]))
+
+    def test_supervisor_rejeita_telemetria_com_formatos_incoerentes(self):
+        resumo = self.executar()
+        casos = (
+            ("envelope", "versao", True),
+            ("envelope", "versao", 2),
+            ("envelope", "ciclo_id", 1),
+            ("envelope", "estado", "PARCIAL"),
+            ("envelope", "total_tentativas", 13),
+            ("envelope", "total_tentativas", None),
+            ("envelope", "url", TOKEN),
+            ("evento", "sequencia", 2),
+            ("evento", "sequencia", False),
+            ("evento", "http_status", 999),
+            ("evento", "http_status", None),
+            ("evento", "resultado", "FALHA_CONEXAO"),
+            ("evento", "duracao_ms", -1),
+            ("evento", "duracao_ms", 1.5),
+            ("evento", "duracao_ms", True),
+            ("evento", "familia", "/users/987654321"),
+            ("evento", "metodo", "POST"),
+            ("evento", "authorization", TOKEN),
+        )
+        for alvo, chave, valor in casos:
+            with self.subTest(alvo=alvo, campo=chave):
+                alterado = copy.deepcopy(resumo)
+                envelope = alterado["telemetria"]
+                (envelope if alvo == "envelope" else envelope["eventos"][0])[chave] = valor
+                resultado = self.supervisionar_saida(json.dumps(alterado), 0)
+                self.assert_telemetria_indisponivel(resultado)
+                self.assertEqual(resultado["motivo"], "worker_nao_confirmou_resultado")
+                self.assertNotIn(TOKEN, repr(resultado))
+        for requisicoes in (True, 0, None):
+            with self.subTest(requisicoes=requisicoes):
+                alterado = dict(resumo, requisicoes=requisicoes)
+                self.assert_telemetria_indisponivel(self.supervisionar_saida(json.dumps(alterado), 0))
+        for status in (None, True, 403):
+            with self.subTest(status=status):
+                alterado = dict(resumo, http_status=status)
+                self.assert_telemetria_indisponivel(self.supervisionar_saida(json.dumps(alterado), 0))
+
+    def test_supervisor_rejeita_json_truncado_ou_com_chave_duplicada(self):
+        resumo = json.dumps(self.executar())
+        duplicado = resumo.replace('"sequencia": 1', '"sequencia": 1, "sequencia": 1')
+        for saida in (resumo[:-1], duplicado, ""):
+            with self.subTest(comprimento=len(saida)):
+                resultado = self.supervisionar_saida(saida, 0)
+                self.assert_telemetria_indisponivel(resultado)
+                self.assertEqual(resultado["motivo"], "worker_nao_confirmou_resultado")
+        self.assert_telemetria_indisponivel(self.supervisionar_saida(resumo, -1))
+
+    def test_supervisor_preserva_negativa_com_telemetria_invalida(self):
+        for status in (401, 403, 429):
+            with self.subTest(status=status):
+                self.falha = status
+                resumo = self.executar()
+                resumo["telemetria"]["eventos"][0]["detalhe"] = TOKEN
+                resultado = self.supervisionar_saida(json.dumps(resumo), 2)
+                self.assert_telemetria_indisponivel(resultado)
+                self.assertEqual(resultado["http_status"], status)
+                self.assertEqual(resultado["motivo"], f"http_{status}")
+                self.assertNotIn(TOKEN, repr(resultado))
+
+    def test_supervisor_aceita_parcial_so_quando_resultado_e_inconclusivo(self):
+        self.falha = httpx.WriteError("FALHA_PRIVADA " + TOKEN)
+        resumo = self.executar()
+        self.assertEqual(resumo["telemetria"]["estado"], "PARCIAL")
+        recebido = self.supervisionar_saida(json.dumps(resumo), 2)
+        self.assertEqual(recebido["telemetria"], resumo["telemetria"])
+        resumo["sucesso"] = True
+        self.assert_telemetria_indisponivel(self.supervisionar_saida(json.dumps(resumo), 0))
+
+    def test_supervisor_rejeita_sucesso_se_evento_indica_erro_http(self):
+        self.falha = 403
+        resumo = self.executar()
+        resumo["sucesso"] = True
+        resultado = self.supervisionar_saida(json.dumps(resumo), 0)
+        self.assert_telemetria_indisponivel(resultado)
+        self.assertEqual(resultado["motivo"], "worker_nao_confirmou_resultado")
+
+    def test_supervisor_preserva_envelope_integro_e_conta_bytes_utf8(self):
+        resumo = self.executar()
+        saida = json.dumps(resumo, ensure_ascii=False)
+        limite = 65536
+        fronteira = saida + " " * (limite - len(saida.encode("utf-8")))
+        self.assertEqual(self.supervisionar_saida(fronteira, 0)["telemetria"], resumo["telemetria"])
+        # Mesmo número de caracteres, mas aumento de bytes UTF-8 no JSON.
+        excesso = fronteira.replace("sintético", "sintéticé", 1)
+        self.assertEqual(len(excesso), len(fronteira))
+        self.assertGreater(len(excesso.encode("utf-8")), limite)
+        self.assert_telemetria_indisponivel(self.supervisionar_saida(excesso, 0))
+
+    def test_supervisor_remove_contagem_fora_do_contrato_sem_perder_telemetria(self):
+        resumo = self.executar()
+        resumo["contagem_coleta"]["ofertas"]["motivos"]["https://example.invalid/privado"] = 1
+        validado = self.supervisionar_saida(json.dumps(resumo), 0)
+        self.assertTrue(validado["sucesso"])
+        self.assertNotIn("contagem_coleta", validado)
+        self.assertEqual(validado["telemetria"], resumo["telemetria"])
+
     def test_supervisor_mata_worker_travado_sem_declarar_sucesso(self):
         entrada = importlib.import_module("homologar_coleta")
         processo=Mock(returncode=-1)
@@ -403,6 +618,8 @@ class HomologacaoColetaTest(unittest.TestCase):
         self.assertFalse(resultado["sucesso"])
         self.assertEqual(resultado["motivo"],"prazo_global_excedido")
         self.assertIsNone(resultado["requisicoes"])
+        self.assertEqual(resultado["telemetria"], dict(versao=1, ciclo_id=None,
+            estado="INDISPONIVEL", total_tentativas=None, eventos=[]))
 
     def test_worker_nao_pode_ser_iniciado_sem_supervisor(self):
         entrada=importlib.import_module("homologar_coleta")

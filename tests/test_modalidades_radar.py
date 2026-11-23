@@ -51,6 +51,38 @@ class ModalidadesRadarTest(unittest.TestCase):
         self.assertEqual(len(r["ofertas"]), 3)
         self.assertFalse(r["publicacao"])
 
+    def test_contagem_separa_descarte_e_quarta_oferta_fora_da_amostra(self):
+        self.resultados += [dict(id="MLB102", name="Mouse Logitech G203 preto", status="active")]
+        self.f.ofertas = self.f.ofertas[:4]
+        self.f.ofertas[0]["currency_id"] = "USD"
+        self.f.ofertas[1]["price"] = -1
+        self.f.ofertas[3]["seller_id"] = 0
+        r = self.executar()
+        produtos, ofertas = (r["contagem_coleta"][k] for k in ("produtos", "ofertas"))
+        campos = ("recebidos", "examinados", "selecionados", "descartados", "fora_da_amostra", "sem_decisao")
+        self.assertEqual([produtos[k] for k in campos], [3, 2, 1, 1, 1, 0])
+        self.assertEqual(produtos["motivos"]["termo_incompativel"], 1)
+        self.assertEqual([ofertas[k] for k in campos], [4, 3, 1, 2, 1, 0])
+        self.assertEqual(ofertas["motivos"]["moeda_incompativel"], 1)
+        self.assertEqual(ofertas["motivos"]["preco_invalido"], 1)
+        self.assertEqual(ofertas["motivos"]["identidade_invalida"], 0)
+        self.assertEqual([o["item_id"] for o in r["ofertas"]], ["MLB502"])
+        self.assertNotIn("MLB", repr(r["contagem_coleta"]))
+        self.assertFalse(r["publicacao"])
+
+    def test_contagem_apos_identidade_divergente_em_detalhes(self):
+        def responder(pedido):
+            if pedido.url.path == "/products/MLB100":
+                return fixtures.httpx.Response(200, json=dict(id="MLB999", name="Mouse Logitech G203"))
+            return self.responder(pedido)
+        self.transporte = fixtures.httpx.MockTransport(responder)
+        r = self.executar()
+        self.assertEqual(r["motivo"], "resposta_incompativel")
+        contagem = r["contagem_coleta"]["produtos"]
+        self.assertEqual(contagem["motivos"]["identidade_divergente"], 1)
+        self.assertEqual(contagem["selecionados"], 0)
+        self.assertEqual(contagem["fora_da_amostra"], 0)
+
     def test_automatico_tendencias_ranking_sem_visitar_urls_de_trends(self):
         r = self.executar("automatico", evidencias_publicas=False)
         self.assertTrue(r["sucesso"], r)

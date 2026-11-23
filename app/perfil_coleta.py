@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,9 @@ import weakref
 import zlib
 from urllib.parse import parse_qsl, urlsplit
 
+from contagem_coleta import iniciar_contagem, resumir_contagem
 from ofertas_catalogo import avaliar_oferta_coletada, preco_catalogo_valido, priorizar_candidatos
+from telemetria_http import MAX_DURACAO_MS, MAX_TENTATIVAS, VERSAO
 
 _ATUAL = ContextVar("perfil_coleta", default=None)
 _REDE = ContextVar("rede_coleta_aprovada", default=False)
@@ -78,7 +81,7 @@ def obter_perfil():
 
 
 class PerfilColeta:
-    MAX_REQUISICOES = 12
+    MAX_REQUISICOES = MAX_TENTATIVAS
     MAX_SEGUNDOS = 60
     MAX_BYTES = 65536
     # Teto conservador de homologação: listas contêm mais dados que um produto.
@@ -133,6 +136,8 @@ class PerfilColeta:
         self.inicio = relogio()
         self.deadline = self.inicio + self.MAX_SEGUNDOS
         self.requisicoes = self.produtos = self.examinadas = self.rejeitadas = 0
+        self.contagem = iniciar_contagem()
+        self._eventos_http = []
         self.categorias = set()
         self._produtos_consultados = set()
         self.busca = dict(fonte="ranking_categoria", conclusao="nao_iniciada",
@@ -154,7 +159,7 @@ class PerfilColeta:
     def falhar(self, motivo):
         self.motivo = self.motivo or motivo
         self._interrompida = True
-        raise InterromperColeta(motivo)
+        raise InterromperColeta(motivo) from None
 
     def vetar(self, motivo="efeito_externo_bloqueado"):
         self.motivo = self.motivo or motivo
@@ -359,7 +364,6 @@ class PerfilColeta:
             self.vetar("corpo_ou_credencial_http_bloqueado")
         self.restante()
         if self.requisicoes >= self.MAX_REQUISICOES: self.falhar("orcamento_http_excedido")
-        self.requisicoes += 1
         self.endpoint = pedido.url.path
         self.etapa = ("consulta_anuncio" if self.endpoint.startswith("/items/") else
                       "consulta_vendedor" if self.endpoint.startswith("/users/") else
@@ -369,36 +373,64 @@ class PerfilColeta:
                       "consulta_categoria" if self.endpoint.startswith("/categories/") else
                       "consulta_mais_vendidos" if self.endpoint.startswith("/highlights/") else
                       "consulta_ofertas" if self.endpoint.endswith("/items") else "consulta_produto")
-        self.http_status = self.erro_provedor = None
         pedido.headers.clear()
         pedido.headers["Authorization"] = "Bearer " + self._token
         pedido.headers["Host"] = "api.mercadolibre.com"
         pedido.headers["Accept"] = "application/json"
         pedido.headers["Accept-Encoding"] = "identity"
+        inicio = self.relogio()
         pedido.extensions["timeout"] = dict.fromkeys(("connect", "read", "write", "pool"), min(8.0, self.restante()))
+        self.http_status = self.erro_provedor = None
+        self.requisicoes += 1
+        evento = dict(sequencia=self.requisicoes, familia=self.etapa, metodo="GET",
+                      http_status=None, duracao_ms=None, resultado="INCONCLUSIVA")
+        self._eventos_http.append(evento)
         autorizado = _REDE.set(True)
         resposta = None
         try:
             resposta = self._send_original(self.cliente, pedido, stream=True, auth=None, follow_redirects=False)
-            self.http_status = resposta.status_code
+            self.http_status = evento["http_status"] = resposta.status_code
+            if resposta.status_code != 200:
+                evento["resultado"] = "HTTP_STATUS"
             self.restante()
             if 300 <= resposta.status_code < 400: self.falhar("redirecionamento_bloqueado")
             if resposta.status_code != 200:
                 self.erro_provedor = "nao_classificado"
                 if 400 <= resposta.status_code <= 599:
-                    self.erro_provedor = self._codigo_erro_provedor(resposta)
+                    self.erro_provedor = self._codigo_erro_provedor(resposta, evento)
                 self.falhar(f"http_{resposta.status_code}")
             limite = self.MAX_BYTES_OFERTAS if self.endpoint.endswith("/items") else self.MAX_BYTES
             resposta._content = self._ler_corpo_limitado(resposta, limite)
+            evento["resultado"] = "CORPO_PROCESSADO"
             self.restante()
             return resposta
+        except (InterromperColeta, ViolacaoColeta):
+            if resposta is not None and evento["resultado"] == "INCONCLUSIVA":
+                evento["resultado"] = "FALHA_LEITURA"
+            raise
         except self.httpx.TimeoutException:
+            evento["resultado"] = "FALHA_LEITURA" if resposta is not None else "TIMEOUT_SEM_STATUS"
             self.falhar("timeout")
-        except self.httpx.RequestError:
+        except self.httpx.RequestError as erro:
+            if resposta is not None:
+                evento["resultado"] = "FALHA_LEITURA"
+            elif isinstance(erro, self.httpx.ConnectError):
+                evento["resultado"] = "FALHA_CONEXAO"
+            elif isinstance(erro, self.httpx.ReadError):
+                evento["resultado"] = "FALHA_APOS_ENVIO"
             self.falhar("falha_conexao")
         finally:
-            if resposta is not None: resposta.close()
-            _REDE.reset(autorizado)
+            try:
+                if resposta is not None:
+                    resposta.close()
+            except BaseException:
+                evento["resultado"] = "INCONCLUSIVA"
+                raise
+            finally:
+                _REDE.reset(autorizado)
+                duracao = (self.relogio() - inicio) * 1000
+                if math.isfinite(duracao) and 0 <= duracao <= MAX_DURACAO_MS:
+                    evento["duracao_ms"] = round(duracao)
 
     def _ler_corpo_limitado(self, resposta, limite):
         """Streaming bruto: limita a expansão gzip antes de alocar todo o corpo.
@@ -446,7 +478,7 @@ class PerfilColeta:
         self.restante()
         return bytes(conteudo)
 
-    def _codigo_erro_provedor(self, resposta):
+    def _codigo_erro_provedor(self, resposta, evento):
         # Não descomprimir conteúdo remoto para fins de diagnóstico. Não usar
         # Response.json(): stream de erro pode ser enorme, lento ou ilegível.
         generico = "nao_classificado"
@@ -469,11 +501,13 @@ class PerfilColeta:
             self.restante()
             objeto = carregar_objeto_restrito(conteudo, self.MAX_ERRO_BYTES)
             self.restante()
-        except InterromperColeta:
+        except (InterromperColeta, ViolacaoColeta):
+            evento["resultado"] = "FALHA_LEITURA"
             raise
         except Exception:
             # Um diagnóstico ilegível nunca transforma HTTP de erro em sucesso.
             # ViolacaoColeta/InterromperColeta continuam interrompendo a coleta.
+            evento["resultado"] = "FALHA_LEITURA"
             return generico
         if objeto is None: return generico
         if "status" in objeto and (type(objeto["status"]) is not int or objeto["status"] != resposta.status_code):
@@ -651,13 +685,17 @@ class PerfilColeta:
         # ambíguos quando o mesmo anúncio aparece mais de uma vez no lote.
         ordem = [o.pop("_indice_coleta") for o in priorizadas]
         ofertas = [o for _, o in sorted(zip(ordem, priorizadas))]
+        eventos = self._eventos_http
+        incompleta = any(e["resultado"] == "INCONCLUSIVA" for e in eventos)
+        telemetria = dict(versao=VERSAO, ciclo_id=None, estado="PARCIAL" if incompleta else "COMPLETA",
+                          total_tentativas=self.requisicoes, eventos=eventos)
         resultado = dict(perfil="homologacao_coleta", sucesso=self.motivo is None,
             estado="interrompida" if self.motivo else "concluida" if self.ofertas else "vazia",
             motivo=self.motivo, termo=self.termo, ofertas=ofertas, ordem_revisao=ordem, busca=dict(self.busca),
             modalidade=self.modalidade,
             etapa=self.etapa, http_status=self.http_status, endpoint=self.endpoint,
             erro_provedor=self.erro_provedor,
-            requisicoes=self.requisicoes, categorias_examinadas=len(self.categorias),
+            requisicoes=self.requisicoes, telemetria=telemetria, categorias_examinadas=len(self.categorias),
             produtos_examinados=self.produtos, ofertas_examinadas=self.examinadas,
             ofertas_rejeitadas=self.rejeitadas, duracao_segundos=round(max(0, self.relogio()-self.inicio), 3),
             limites=dict(requisicoes=12, segundos=60, categorias=1, produtos=self.max_produtos, ofertas=self.max_ofertas),
@@ -667,4 +705,6 @@ class PerfilColeta:
             if isinstance(valor, list): return [limpar(v) for v in valor]
             if isinstance(valor, dict): return {k: limpar(v) for k, v in valor.items()}
             return valor
-        return limpar(resultado)
+        resultado = limpar(resultado)
+        resultado["contagem_coleta"] = resumir_contagem(self.contagem)
+        return resultado
