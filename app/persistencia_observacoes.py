@@ -173,6 +173,9 @@ def abrir_historico_isolado(diretorio_testes):
     """
     raiz = Path(diretorio_testes).resolve()
     temporarios = Path(tempfile.gettempdir()).resolve()
+    projeto = Path(__file__).resolve().parent.parent
+    if raiz.is_relative_to(projeto) or projeto.is_relative_to(raiz):
+        raise ValueError("diretorio_teste_invalido")
     if raiz == temporarios or not raiz.is_relative_to(temporarios) or not raiz.is_dir():
         raise ValueError("diretorio_teste_invalido")
     arquivo = raiz / "observacoes_precos.sqlite3"

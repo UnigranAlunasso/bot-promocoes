@@ -286,6 +286,17 @@ class PersistenciaObservacoesTest(unittest.TestCase):
                     self.fail("Destino operacional não pode abrir")
         conectar.assert_not_called()
 
+    def test_projeto_dentro_de_temporarios_tambem_e_recusado(self):
+        projeto = Path(__file__).resolve().parent.parent
+        with patch.object(self.p.tempfile, "gettempdir", return_value=str(projeto.parent.parent)):
+            with patch("sqlite3.connect", side_effect=AssertionError("Nao conectar")) as conectar:
+                for destino in (projeto, projeto / "app", projeto.parent):
+                    with self.subTest(destino=destino):
+                        with self.assertRaisesRegex(ValueError, "^diretorio_teste_invalido$"):
+                            with self.p.abrir_historico_isolado(destino):
+                                self.fail("Destino do projeto nao pode abrir")
+                conectar.assert_not_called()
+
     def test_grau_desconhecido_nao_vira_consulta_de_todos_os_registros(self):
         with self.p.abrir_historico_isolado(self.raiz) as repo:
             self.capturar(repo, 7, 149.9, verificado=False)
